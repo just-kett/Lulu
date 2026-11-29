@@ -1,7 +1,9 @@
 import asyncio
+from collections import deque
 from datetime import timedelta
 import os
 import re
+import time
 import unicodedata
 import discord
 from discord.ext import commands
@@ -16,6 +18,12 @@ COMMANDER_ID = int(raw_commander) if raw_commander.isdigit() else None
 
 CUSTOM_EMOTE_RE = re.compile(r'<a?:([a-zA-Z0-9_]+):(\d+)>')
 URL_RE = re.compile(r'https?://[^\s<>()]+', re.IGNORECASE)
+ZERO_WIDTH_RE = re.compile(r'[\u200b-\u200f\u202a-\u202e\ufeff]')
+INLINE_SEP_RE = re.compile(r'(?<=\w)[._\-*|`~]+(?=\w)')
+INVITE_RE = re.compile(
+    r'(?:https?://)?(?:www\.)?(?:discord\.gg|discord\.com/invite|discordapp\.com/invite)/[a-zA-Z0-9-]+',
+    re.IGNORECASE,
+)
 TENOR_VIEW_RE = re.compile(r'^https?://(?:www\.)?tenor\.com/view/(?:[^/?#\s]*-)?(\d+)', re.IGNORECASE)
 TENOR_MEDIA_RE = re.compile(r'^https?://(?:media\d*|c)\.tenor\.com/([^/?#\s]+)/', re.IGNORECASE)
 GIPHY_PAGE_RE = re.compile(r'^https?://(?:www\.)?giphy\.com/gifs/(?:[^/?#\s]*-)?([a-zA-Z0-9]+)', re.IGNORECASE)
@@ -159,6 +167,41 @@ def _compile_word_pattern(word: str) -> re.Pattern:
     return re.compile(f"{prefix}{escaped}{suffix}", re.IGNORECASE | re.UNICODE)
 
 
+def _deobfuscate_text(text: str) -> str:
+    """Loại bỏ ký tự ẩn và dấu phân tách lách luật xen giữa các ký tự trong một từ."""
+    no_zw = ZERO_WIDTH_RE.sub("", text)
+    no_urls = URL_RE.sub(" ", no_zw)
+    return INLINE_SEP_RE.sub("", no_urls)
+
+
+def _add_chunked_fields(
+    embed: discord.Embed,
+    title: str,
+    entries: list[str],
+    chunk_limit: int = 950,
+) -> None:
+    if not entries:
+        embed.add_field(name=f"{title} (0)", value="*Trống*", inline=False)
+        return
+
+    chunks: list[str] = []
+    current = ""
+    for item in entries:
+        addition = f", {item}" if current else item
+        if len(current) + len(addition) > chunk_limit:
+            chunks.append(current)
+            current = item
+        else:
+            current += addition
+    if current:
+        chunks.append(current)
+
+    total = len(chunks)
+    for idx, chunk in enumerate(chunks, start=1):
+        field_name = f"{title} ({len(entries)})" if total == 1 else f"{title} ({idx}/{total})"
+        embed.add_field(name=field_name, value=chunk, inline=False)
+
+
 class Moderation(commands.Cog):
     """Cog quản trị máy chủ: lọc từ/emote/sticker cấm, cảnh cáo, xóa tin nhắn và ban thành viên."""
 
@@ -166,6 +209,7 @@ class Moderation(commands.Cog):
         self.bot = bot
         self.commander_id = COMMANDER_ID
         self._filter_cache: dict[int, dict] = {}
+        self._spam_tracker: dict[tuple[int, int], deque[float]] = {}
 
     async def cog_load(self):
         await asyncio.to_thread(db.init_db)
@@ -205,11 +249,15 @@ class Moderation(commands.Cog):
             return cached
 
         gid_str = str(guild_id)
-        items, max_warnings, mute_minutes = await asyncio.gather(
+        items, mod_cfg = await asyncio.gather(
             asyncio.to_thread(db.list_banned_items, gid_str),
-            asyncio.to_thread(db.get_guild_max_warnings, gid_str),
-            asyncio.to_thread(db.get_guild_mute_minutes, gid_str),
+            asyncio.to_thread(db.get_guild_mod_settings, gid_str),
         )
+        max_warnings = mod_cfg["max_warnings"]
+        mute_minutes = mod_cfg["mute_minutes"]
+        spam_limit = mod_cfg["spam_limit"]
+        spam_window = mod_cfg["spam_window"]
+        block_invites = mod_cfg["block_invites"]
 
         word_patterns: list[tuple[str, re.Pattern]] = []
         emote_ids: set[str] = set()
@@ -263,6 +311,9 @@ class Moderation(commands.Cog):
             "gif_names": gif_names,
             "max_warnings": max_warnings,
             "mute_minutes": mute_minutes,
+            "spam_limit": spam_limit,
+            "spam_window": spam_window,
+            "block_invites": block_invites,
         }
         self._filter_cache[guild_id] = rules
         return rules
@@ -370,6 +421,9 @@ class Moderation(commands.Cog):
 
         combined_content = "\n".join(contents)
 
+        if rules.get("block_invites") and INVITE_RE.search(combined_content):
+            return "Gửi link mời Discord không được phép"
+
         for name, emote_id in CUSTOM_EMOTE_RE.findall(combined_content):
             if emote_id in rules["emote_ids"] or name.lower() in rules["emote_names"]:
                 return f"Sử dụng emote bị cấm: `:{name}:`"
@@ -379,9 +433,10 @@ class Moderation(commands.Cog):
             if u_val and u_val in norm_content:
                 return f"Sử dụng emote bị cấm: {u_label}"
 
-        text_only = CUSTOM_EMOTE_RE.sub(" ", combined_content)
+        text_only = ZERO_WIDTH_RE.sub("", CUSTOM_EMOTE_RE.sub(" ", combined_content))
+        deobfuscated = _deobfuscate_text(text_only)
         for label, pattern in rules["word_patterns"]:
-            if pattern.search(text_only):
+            if pattern.search(text_only) or pattern.search(deobfuscated):
                 return f"Sử dụng từ ngữ bị cấm: `{label}`"
 
         return None
@@ -485,6 +540,27 @@ class Moderation(commands.Cog):
                 return f"Thả reaction bị cấm: {u_label}"
         return None
 
+    async def _check_spam_burst(self, message: discord.Message) -> str | None:
+        if not message.guild:
+            return None
+        rules = await self._get_guild_rules(message.guild.id)
+        limit = rules.get("spam_limit", 0)
+        window = rules.get("spam_window", 5)
+        if limit <= 0:
+            return None
+
+        key = (message.guild.id, message.author.id)
+        now = time.monotonic()
+        dq = self._spam_tracker.setdefault(key, deque())
+        cutoff = now - window
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        dq.append(now)
+        if len(dq) >= limit:
+            dq.clear()
+            return f"Spam tin nhắn liên tục ({limit} tin trong {window} giây)"
+        return None
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         if not message.guild or self._is_exempt(message.author):
@@ -493,6 +569,11 @@ class Moderation(commands.Cog):
         reason = await self.find_violation(message)
         if reason:
             await self._handle_violation(message, reason)
+            return
+
+        spam_reason = await self._check_spam_burst(message)
+        if spam_reason:
+            await self._handle_violation(message, spam_reason)
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
@@ -562,7 +643,7 @@ class Moderation(commands.Cog):
             return False
         return True
 
-    @commands.command(name='banword')
+    @commands.hybrid_command(name='banword')
     async def ban_word(self, ctx: commands.Context, *, word: str = ""):
         """Thêm từ hoặc cụm từ vào danh sách cấm."""
         if not await self._require_admin(ctx):
@@ -588,7 +669,7 @@ class Moderation(commands.Cog):
         else:
             await ctx.reply(f"Từ `{clean_word}` đã có sẵn trong danh sách cấm từ trước rồi ạ.")
 
-    @commands.command(name='unbanword')
+    @commands.hybrid_command(name='unbanword')
     async def unban_word(self, ctx: commands.Context, *, word: str = ""):
         """Gỡ từ hoặc cụm từ khỏi danh sách cấm."""
         if not await self._require_admin(ctx):
@@ -625,7 +706,7 @@ class Moderation(commands.Cog):
                 pass
         return []
 
-    @commands.command(name='banemote')
+    @commands.hybrid_command(name='banemote')
     async def ban_emote(self, ctx: commands.Context, *, emotes_text: str = ""):
         """Thêm một hoặc nhiều emote (custom emote hoặc emoji mặc định) vào danh sách cấm."""
         if not await self._require_admin(ctx):
@@ -661,7 +742,7 @@ class Moderation(commands.Cog):
             parts.append("Đã có sẵn trong danh sách: " + ", ".join(existed_labels))
         await ctx.reply(_format_batch_reply(parts) if parts else "Không nhận diện được emote hợp lệ.")
 
-    @commands.command(name='unbanemote')
+    @commands.hybrid_command(name='unbanemote')
     async def unban_emote(self, ctx: commands.Context, *, emotes_text: str = ""):
         """Gỡ một hoặc nhiều emote khỏi danh sách cấm."""
         if not await self._require_admin(ctx):
@@ -729,7 +810,7 @@ class Moderation(commands.Cog):
                 targets.append((f"name:{clean_arg.lower()}", clean_arg))
         return targets
 
-    @commands.command(name='bansticker')
+    @commands.hybrid_command(name='bansticker')
     async def ban_sticker(self, ctx: commands.Context, *, arg: str = ""):
         """Cấm sticker (bằng cách reply tin nhắn chứa sticker hoặc nhập ID/tên sticker)."""
         if not await self._require_admin(ctx):
@@ -767,7 +848,7 @@ class Moderation(commands.Cog):
             parts.append("Đã có sẵn trong danh sách: " + ", ".join(existed_labels))
         await ctx.reply("\n".join(parts))
 
-    @commands.command(name='unbansticker')
+    @commands.hybrid_command(name='unbansticker')
     async def unban_sticker(self, ctx: commands.Context, *, arg: str = ""):
         """Gỡ sticker khỏi danh sách cấm."""
         if not await self._require_admin(ctx):
@@ -882,7 +963,7 @@ class Moderation(commands.Cog):
 
         return targets
 
-    @commands.command(name='bangif')
+    @commands.hybrid_command(name='bangif')
     async def ban_gif(self, ctx: commands.Context, *, arg: str = ""):
         """Cấm một hoặc nhiều GIF cùng lúc (reply tin nhắn, gửi kèm nhiều file .gif, hoặc dán nhiều link Tenor/Giphy)."""
         if not await self._require_admin(ctx):
@@ -920,7 +1001,7 @@ class Moderation(commands.Cog):
             parts.append("Đã có sẵn trong danh sách: " + ", ".join(existed_labels))
         await ctx.reply(_format_batch_reply(parts))
 
-    @commands.command(name='unbangif')
+    @commands.hybrid_command(name='unbangif')
     async def unban_gif(self, ctx: commands.Context, *, arg: str = ""):
         """Gỡ một hoặc nhiều GIF khỏi danh sách cấm."""
         if not await self._require_admin(ctx):
@@ -961,15 +1042,27 @@ class Moderation(commands.Cog):
             parts.append("Không tìm thấy trong danh sách: " + ", ".join(not_found))
         await ctx.reply(_format_batch_reply(parts))
 
-    @commands.command(name='banlist')
+    @commands.hybrid_command(name='banlist')
     async def list_banned(self, ctx: commands.Context):
         """Hiển thị toàn bộ danh sách từ, emote, sticker, GIF đang bị cấm trong server."""
         if not await self._require_admin(ctx):
             return
 
-        items = await asyncio.to_thread(db.list_banned_items, str(ctx.guild.id))
-        max_warn = await asyncio.to_thread(db.get_guild_max_warnings, str(ctx.guild.id))
-        mute_mins = await asyncio.to_thread(db.get_guild_mute_minutes, str(ctx.guild.id))
+        if ctx.interaction:
+            await ctx.defer()
+
+        items, mod_cfg = await asyncio.gather(
+            asyncio.to_thread(db.list_banned_items, str(ctx.guild.id)),
+            asyncio.to_thread(db.get_guild_mod_settings, str(ctx.guild.id)),
+        )
+        max_warn = mod_cfg["max_warnings"]
+        mute_mins = mod_cfg["mute_minutes"]
+        spam_limit = mod_cfg["spam_limit"]
+        spam_window = mod_cfg["spam_window"]
+        block_invites = mod_cfg["block_invites"]
+
+        spam_str = f"{spam_limit} tin/{spam_window}s" if spam_limit > 0 else "Tắt"
+        invite_str = "Bật" if block_invites else "Tắt"
 
         words = [f"`{i['display_label']}`" for i in items if i["item_type"] == "word"]
         emotes = [i["display_label"] for i in items if i["item_type"] == "emote"]
@@ -978,32 +1071,38 @@ class Moderation(commands.Cog):
 
         embed = discord.Embed(
             title=f"Danh sách kiểm duyệt — {ctx.guild.name}",
-            description=f"Ngưỡng cảnh cáo: **{max_warn} lần** → Tự động Mute **{mute_mins} phút**",
+            description=(
+                f"Ngưỡng: **{max_warn} lần** → Mute **{mute_mins} phút** | "
+                f"Anti-spam: **{spam_str}** | Chặn link mời: **{invite_str}**"
+            ),
             color=discord.Color.blue(),
         )
-        embed.add_field(
-            name=f"Từ bị cấm ({len(words)})",
-            value=", ".join(words)[:1000] if words else "*Trống*",
-            inline=False,
-        )
-        embed.add_field(
-            name=f"Emote bị cấm ({len(emotes)})",
-            value=", ".join(emotes)[:1000] if emotes else "*Trống*",
-            inline=False,
-        )
-        embed.add_field(
-            name=f"Sticker bị cấm ({len(stickers)})",
-            value=", ".join(stickers)[:1000] if stickers else "*Trống*",
-            inline=False,
-        )
-        embed.add_field(
-            name=f"GIF bị cấm ({len(gifs)})",
-            value=", ".join(gifs)[:1000] if gifs else "*Trống*",
-            inline=False,
-        )
-        await ctx.reply(embed=embed)
+        _add_chunked_fields(embed, "Từ bị cấm", words)
+        _add_chunked_fields(embed, "Emote bị cấm", emotes)
+        _add_chunked_fields(embed, "Sticker bị cấm", stickers)
+        _add_chunked_fields(embed, "GIF bị cấm", gifs)
 
-    @commands.command(name='warn')
+        if len(embed.fields) <= 25 and len(embed) <= 5800:
+            await ctx.reply(embed=embed)
+            return
+
+        embeds_to_send: list[discord.Embed] = []
+        base_embed = discord.Embed(title=embed.title, description=embed.description, color=discord.Color.blue())
+        for f in embed.fields:
+            if len(base_embed.fields) >= 20 or (len(base_embed) + len(f.name) + len(f.value)) > 5500:
+                embeds_to_send.append(base_embed)
+                base_embed = discord.Embed(title=f"{embed.title} (tiếp)", color=discord.Color.blue())
+            base_embed.add_field(name=f.name, value=f.value, inline=False)
+        if base_embed.fields:
+            embeds_to_send.append(base_embed)
+
+        for idx, eb in enumerate(embeds_to_send):
+            if idx == 0:
+                await ctx.reply(embed=eb)
+            else:
+                await ctx.send(embed=eb)
+
+    @commands.hybrid_command(name='warn')
     async def warn_member(self, ctx: commands.Context, member: discord.Member, *, reason: str = "Vi phạm nội quy máy chủ"):
         """Gửi cảnh cáo thủ công tới thành viên và tự động mute nếu đạt ngưỡng."""
         if not await self._require_admin(ctx):
@@ -1042,7 +1141,7 @@ class Moderation(commands.Cog):
                 f"Chỉ huy {member.mention}, đừng có gửi mấy cái biến thái như thế nữa!"
             )
 
-    @commands.command(name='warns')
+    @commands.hybrid_command(name='warns')
     async def view_warnings(self, ctx: commands.Context, member: discord.Member | None = None):
         """Xem số lần và lịch sử cảnh cáo của bản thân hoặc thành viên."""
         if not ctx.guild:
@@ -1072,7 +1171,7 @@ class Moderation(commands.Cog):
         )
         await ctx.reply(embed=embed)
 
-    @commands.command(name='clearwarn')
+    @commands.hybrid_command(name='clearwarn')
     async def clear_warnings(self, ctx: commands.Context, member: discord.Member):
         """Xóa toàn bộ cảnh cáo đang hiệu lực cho một thành viên."""
         if not await self._require_admin(ctx):
@@ -1081,7 +1180,7 @@ class Moderation(commands.Cog):
         cleared = await asyncio.to_thread(db.clear_active_warnings, str(ctx.guild.id), str(member.id))
         await ctx.reply(f"Dạ, em đã xóa **{cleared}** cảnh cáo cho **{member.display_name}** rồi ạ.")
 
-    @commands.command(name='maxwarn')
+    @commands.hybrid_command(name='maxwarn')
     async def set_max_warn(self, ctx: commands.Context, count: int | None = None):
         """Xem hoặc thay đổi ngưỡng cảnh cáo tối đa trước khi tự động Mute."""
         if not await self._require_admin(ctx):
@@ -1101,7 +1200,7 @@ class Moderation(commands.Cog):
         self._invalidate_cache(ctx.guild.id)
         await ctx.reply(f"Dạ, em đã cập nhật ngưỡng cảnh cáo tự động Mute thành **{count} lần** rồi ạ!")
 
-    @commands.command(name='mutetime')
+    @commands.hybrid_command(name='mutetime')
     async def set_mute_time(self, ctx: commands.Context, minutes: int | None = None):
         """Xem hoặc thay đổi thời gian Mute (phút) khi vượt ngưỡng cảnh cáo."""
         if not await self._require_admin(ctx):
@@ -1121,7 +1220,7 @@ class Moderation(commands.Cog):
         self._invalidate_cache(ctx.guild.id)
         await ctx.reply(f"Dạ, em đã cập nhật thời gian tự động Mute thành **{minutes} phút** rồi ạ!")
 
-    @commands.command(name='mute')
+    @commands.hybrid_command(name='mute')
     async def mute_member(self, ctx: commands.Context, member: discord.Member, minutes: int | None = None, *, reason: str = "Vi phạm quy định máy chủ"):
         """Mute (timeout) trực tiếp một thành viên trong số phút chỉ định."""
         if not await self._require_admin(ctx):
@@ -1144,7 +1243,7 @@ class Moderation(commands.Cog):
         else:
             await ctx.reply(f"Không thể mute **{member.display_name}**: {mute_err}")
 
-    @commands.command(name='unmute')
+    @commands.hybrid_command(name='unmute')
     async def unmute_member(self, ctx: commands.Context, member: discord.Member):
         """Gỡ Mute (timeout) cho một thành viên."""
         if not await self._require_admin(ctx):
@@ -1158,7 +1257,7 @@ class Moderation(commands.Cog):
         except discord.HTTPException as e:
             await ctx.reply(f"Lỗi Discord API khi gỡ mute: {e}")
 
-    @commands.command(name='ban')
+    @commands.hybrid_command(name='ban')
     async def ban_member(self, ctx: commands.Context, member: discord.Member, *, reason: str = "Vi phạm quy định máy chủ"):
         """Ban trực tiếp một thành viên khỏi máy chủ."""
         if not await self._require_admin(ctx):
@@ -1183,7 +1282,7 @@ class Moderation(commands.Cog):
         else:
             await ctx.reply(f"Không thể Ban **{member.display_name}**: {ban_err}")
 
-    @commands.command(name='unban')
+    @commands.hybrid_command(name='unban')
     async def unban_member(self, ctx: commands.Context, user_id: str = ""):
         """Gỡ Ban cho thành viên theo User ID."""
         if not await self._require_admin(ctx):
@@ -1205,7 +1304,7 @@ class Moderation(commands.Cog):
         except discord.HTTPException as e:
             await ctx.reply(f"Lỗi Discord API khi gỡ ban: {e}")
 
-    @commands.command(name='purge')
+    @commands.hybrid_command(name='purge')
     async def purge_messages(self, ctx: commands.Context, amount: int = 0):
         """Xóa nhanh N tin nhắn gần nhất trong kênh (từ 1 đến 100)."""
         if not await self._require_admin(ctx):
@@ -1215,18 +1314,60 @@ class Moderation(commands.Cog):
             await ctx.reply("Chỉ huy vui lòng nhập số lượng tin nhắn cần xóa từ `1` đến `100` (VD: `!purge 10`).")
             return
 
+        if ctx.interaction:
+            await ctx.defer(ephemeral=True)
+
         try:
-            deleted = await ctx.channel.purge(limit=amount + 1)
-            actual_deleted = max(0, len(deleted) - 1)
-            msg = await ctx.send(f"Đã dọn dẹp **{actual_deleted}** tin nhắn theo lệnh của {ctx.author.mention}.")
-            await asyncio.sleep(4)
-            await msg.delete()
+            purge_limit = amount if ctx.interaction else amount + 1
+            deleted = await ctx.channel.purge(limit=purge_limit)
+            actual_deleted = len(deleted) if ctx.interaction else max(0, len(deleted) - 1)
+            if ctx.interaction:
+                await ctx.reply(f"Đã dọn dẹp **{actual_deleted}** tin nhắn theo lệnh của {ctx.author.mention}.")
+            else:
+                msg = await ctx.send(f"Đã dọn dẹp **{actual_deleted}** tin nhắn theo lệnh của {ctx.author.mention}.")
+                await asyncio.sleep(4)
+                await msg.delete()
         except discord.Forbidden:
             await ctx.reply("LuLu thiếu quyền **Manage Messages** để xóa tin nhắn trong kênh này.")
         except discord.HTTPException as e:
             await ctx.reply(f"Không thể xóa tin nhắn: {e}")
 
-    @commands.command(name='modhelp')
+    @commands.hybrid_command(name='antispam')
+    async def set_antispam(self, ctx: commands.Context, count: str = "", window: int = 5):
+        """Xem hoặc cấu hình chống spam tin nhắn liên tiếp (VD: !antispam 6 5 hoặc !antispam off)."""
+        if not await self._require_admin(ctx):
+            return
+
+        gid = str(ctx.guild.id)
+        clean = count.strip().lower()
+        if not clean:
+            cfg = await asyncio.to_thread(db.get_guild_mod_settings, gid)
+            if cfg["spam_limit"] <= 0:
+                await ctx.reply("Chống spam hiện đang **tắt**.")
+            else:
+                await ctx.reply(
+                    f"Chống spam hiện tại: cảnh cáo nếu gửi từ **{cfg['spam_limit']} tin** trong **{cfg['spam_window']} giây**."
+                )
+            return
+
+        if clean in ("off", "tat", "0", "disable"):
+            await asyncio.to_thread(db.set_guild_antispam, gid, 0, 5)
+            self._invalidate_cache(ctx.guild.id)
+            await ctx.reply("Dạ, em đã **tắt** tính năng chống spam tin nhắn liên tiếp rồi ạ.")
+            return
+
+        if not clean.isdigit() or int(clean) < 2 or int(clean) > 50 or window < 1 or window > 60:
+            await ctx.reply("Cú pháp hợp lệ: `!antispam <số_tin 2-50> [giây 1-60]` hoặc `!antispam off`.")
+            return
+
+        limit_val = int(clean)
+        await asyncio.to_thread(db.set_guild_antispam, gid, limit_val, window)
+        self._invalidate_cache(ctx.guild.id)
+        await ctx.reply(
+            f"Dạ, em đã bật chống spam: **{limit_val} tin** trong **{window} giây**."
+        )
+
+    @commands.hybrid_command(name='modhelp')
     async def mod_help(self, ctx: commands.Context):
         """Hiển thị hướng dẫn các lệnh quản trị của LuLu."""
         embed = discord.Embed(
@@ -1249,13 +1390,15 @@ class Moderation(commands.Cog):
             inline=False,
         )
         embed.add_field(
-            name="Cảnh cáo & Ngưỡng",
+            name="Cảnh cáo & Bảo vệ",
             value=(
                 "`!warn @user [lý do]` — Cảnh cáo\n"
                 "`!warns [@user]` — Xem cảnh cáo\n"
                 "`!clearwarn @user` — Xóa cảnh cáo\n"
                 "`!maxwarn [số]` — Ngưỡng Mute\n"
-                "`!mutetime [phút]` — Thời gian"
+                "`!mutetime [phút]` — Thời gian Mute\n"
+                "`!antispam [tin] [s]` — Chống spam\n"
+                "`!blockinvites [on/off]` — Chặn link mời"
             ),
             inline=True,
         )
@@ -1266,11 +1409,13 @@ class Moderation(commands.Cog):
                 "`!unmute @user` — Gỡ Mute\n"
                 "`!ban @user [lý do]` — Ban\n"
                 "`!unban <ID>` — Gỡ Ban\n"
-                "`!purge <1-100>` — Xóa tin nhắn"
+                "`!purge <1-100>` — Xóa tin nhắn\n"
+                "`!memo [@user]` — Xem/sửa ghi nhớ\n"
+                "`!persona` — Quy tắc ứng xử"
             ),
             inline=True,
         )
-        embed.set_footer(text="Tiền tố: ! hoặc @LuLu  |  Yêu cầu quyền Quản trị viên hoặc Chỉ huy")
+        embed.set_footer(text="Hỗ trợ cả !lệnh, /lệnh và @LuLu  |  Yêu cầu quyền Quản trị viên hoặc Chỉ huy")
         await ctx.reply(embed=embed)
 
 

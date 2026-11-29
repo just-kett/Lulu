@@ -27,6 +27,32 @@ CLEAR_APPROVE_RE = re.compile(
     re.IGNORECASE | re.UNICODE,
 )
 CLEAR_COOLDOWN_SECONDS = 3600
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+SUPPORTED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"}
+SUPPORTED_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+
+def _split_discord_message(text: str, limit: int = 1950) -> list[str]:
+    """Chia tin nhắn dài hơn giới hạn 2000 ký tự của Discord thành các đoạn gọn gàng."""
+    clean = text.strip()
+    if not clean:
+        return []
+    if len(clean) <= limit:
+        return [clean]
+
+    chunks: list[str] = []
+    remaining = clean
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = remaining.rfind(" ", 0, limit)
+        if cut < 1:
+            cut = limit
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
 
 
 class Chat(commands.Cog):
@@ -205,7 +231,54 @@ class Chat(commands.Cog):
             normalized,
         )
 
-    async def _respond(self, message: discord.Message, prompt: str):
+    async def _extract_images(
+        self,
+        message: discord.Message,
+        replied_message: discord.Message | None = None,
+    ) -> list[tuple[bytes, str]]:
+        """Trích xuất tối đa 3 ảnh hợp lệ từ tin nhắn hiện tại hoặc tin nhắn được reply."""
+        candidates = list(getattr(message, "attachments", []) or [])
+        if not candidates and replied_message is not None:
+            candidates = list(getattr(replied_message, "attachments", []) or [])
+
+        images: list[tuple[bytes, str]] = []
+        for att in candidates:
+            if len(images) >= 3:
+                break
+            ctype = (getattr(att, "content_type", "") or "").split(";", 1)[0].strip().lower()
+            fname = (getattr(att, "filename", "") or "").lower()
+            size = getattr(att, "size", 0) or 0
+            if size > MAX_IMAGE_BYTES:
+                continue
+            if ctype not in SUPPORTED_IMAGE_TYPES and not fname.endswith(SUPPORTED_IMAGE_EXTS):
+                continue
+            if ctype not in SUPPORTED_IMAGE_TYPES:
+                if fname.endswith(".png"):
+                    ctype = "image/png"
+                elif fname.endswith(".webp"):
+                    ctype = "image/webp"
+                elif fname.endswith(".gif"):
+                    ctype = "image/gif"
+                else:
+                    ctype = "image/jpeg"
+            elif ctype == "image/jpg":
+                ctype = "image/jpeg"
+
+            try:
+                data = await att.read()
+                if data:
+                    images.append((data, ctype))
+            except Exception:
+                continue
+        return images
+
+    async def _respond(
+        self,
+        message: discord.Message,
+        prompt: str,
+        replied_message: discord.Message | None = None,
+        reply_ctx: commands.Context | None = None,
+    ):
         """Xử lý mô hình Hybrid: kết hợp Hồ sơ Dài hạn (User Memo) và Ngữ cảnh Ngắn hạn (Phòng chat)."""
         session_id = self._get_session_id(message)
         author_id = str(message.author.id)
@@ -280,6 +353,9 @@ class Chat(commands.Cog):
         if emoji_instruction:
             hybrid_instruction_parts.append(emoji_instruction)
 
+        custom_rule = await asyncio.to_thread(db.get_persona_rule, author_name)
+        extra_persona_line = f"\n- Lưu ý riêng về {author_name}: {custom_rule}" if custom_rule else ""
+
         profile_instruction = (
             f"HỒ SƠ NGƯỜI ĐANG NÓI CHUYỆN:\n"
             f"- Tên: {author_name}\n"
@@ -287,8 +363,7 @@ class Chat(commands.Cog):
             f"- Những điều bạn đã ghi nhớ về người này: {user_notes}\n\n"
             f"QUY TẮC ỨNG XỬ:\n"
             f"- Với Chỉ huy Kett: Luôn dịu dàng, quan tâm đặc biệt và xưng hô 'Chỉ huy'.\n"
-            f"- Với chỉ huy khác: Thân thiện, hòa đồng với các chỉ huy khác và cũng xưng hô 'Chỉ huy'.\n"
-            f"- Với chỉ huy có tên hiển thị là Cocoa: Đây là đàn anh đáng kinh của bạn và bạn rất quý anh ấy"
+            f"- Với chỉ huy khác: Thân thiện, hòa đồng với các chỉ huy khác và cũng xưng hô 'Chỉ huy'.{extra_persona_line}"
             )
         hybrid_instruction_parts.append(profile_instruction)
 
@@ -318,26 +393,39 @@ class Chat(commands.Cog):
 
         print(f"[LuLu Debug] Session: {session_id} | Người nói: {author_name} ({'Chỉ huy' if is_cmd else 'Thành viên'}) | Emote: {len(emoji_mention_map)}")
 
+        images = await self._extract_images(message, replied_message=replied_message)
         clean_user_prompt = re.sub(r'<a?:([a-zA-Z0-9_]+):[^>]*>', r':\1:', formatted_prompt)
+        if images and not prompt.strip():
+            clean_user_prompt = f"{clean_user_prompt} [Đã gửi kèm ảnh]".strip()
+
         history = await asyncio.to_thread(db.load_history, session_id)
         clean_history = self._sanitize_history_for_llm(history)
         llm_history = clean_history + [{"role": "user", "content": clean_user_prompt}]
 
-        try:
-            async with message.channel.typing():
-                raw_answer = await asyncio.to_thread(
-                    ask_llm,
-                    prompt=clean_user_prompt,
-                    history=llm_history,
-                    extra_instruction=full_extra_instruction,
-                )
-        except Exception:
-            raw_answer = await asyncio.to_thread(
-                ask_llm,
-                prompt=clean_user_prompt,
-                history=llm_history,
-                extra_instruction=full_extra_instruction,
-            )
+        raw_answer = None
+        last_err = None
+        async with message.channel.typing():
+            for _ in range(2):
+                try:
+                    raw_answer = await asyncio.to_thread(
+                        ask_llm,
+                        prompt=clean_user_prompt,
+                        history=llm_history,
+                        extra_instruction=full_extra_instruction,
+                        images=images or None,
+                    )
+                    break
+                except Exception as e:
+                    last_err = e
+
+        if raw_answer is None:
+            print(f"[LuLu Error] Không thể gọi Gemini API: {last_err}")
+            err_msg = "Dạ xin lỗi Chỉ huy, kết nối tới hệ thống xử lý AI đang tạm gián đoạn, vui lòng thử lại sau một chút nhé ạ."
+            if reply_ctx:
+                await reply_ctx.reply(err_msg)
+            else:
+                await message.reply(err_msg)
+            return
 
         print(f"[LuLu Debug] Raw answer từ AI: {repr(raw_answer)}")
 
@@ -389,26 +477,36 @@ class Chat(commands.Cog):
         bot_id = str(bot_user.id) if bot_user else "bot"
         bot_name = bot_user.display_name if bot_user else "LuLu"
 
-        await asyncio.to_thread(
-            db.save_message_pair,
-            session_id,
-            clean_user_prompt,
-            author_id,
-            author_name,
-            raw_answer,
-            bot_id,
-            bot_name,
-        )
+        formatted_answer = self._format_emojis_in_text(raw_answer, emoji_mention_map).strip()
 
-        formatted_answer = self._format_emojis_in_text(raw_answer, emoji_mention_map)
+        if formatted_answer:
+            await asyncio.to_thread(
+                db.save_message_pair,
+                session_id,
+                clean_user_prompt,
+                author_id,
+                author_name,
+                raw_answer,
+                bot_id,
+                bot_name,
+            )
+            print(f"[LuLu Debug] Formatted answer gửi Discord: {repr(formatted_answer)}")
+            for idx, chunk in enumerate(_split_discord_message(formatted_answer)):
+                if idx == 0:
+                    if reply_ctx:
+                        await reply_ctx.reply(chunk)
+                    else:
+                        await message.reply(chunk)
+                else:
+                    await message.channel.send(chunk)
+        elif not react_emoji:
+            if reply_ctx:
+                await reply_ctx.reply("Dạ?")
+            else:
+                await message.reply("Dạ?")
 
-        print(f"[LuLu Debug] Formatted answer gửi Discord: {repr(formatted_answer)}")
         if react_emoji:
             print(f"[LuLu Debug] Reaction sẽ thả: {repr(react_emoji)}")
-
-        await message.reply(formatted_answer)
-
-        if react_emoji:
             try:
                 await message.add_reaction(react_emoji)
             except (discord.DiscordException, TypeError, ValueError) as e:
@@ -433,7 +531,7 @@ class Chat(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.author == self.bot.user:
+        if message.author == self.bot.user or message.author.bot:
             return
 
         mod_cog = self.bot.get_cog("Moderation")
@@ -452,19 +550,20 @@ class Chat(commands.Cog):
         if "hey lucia" in message.content.lower() or "hey lulu" in message.content.lower():
             await self._respond(message, message.content)
 
-        elif message.reference:
-            replied_message = await message.channel.fetch_message(
-                message.reference.message_id
-            )
+        elif message.reference and message.reference.message_id:
+            try:
+                replied_message = await message.channel.fetch_message(
+                    message.reference.message_id
+                )
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return
 
             if replied_message.author == self.bot.user:
-                await self._respond(message, message.content)
+                await self._respond(message, message.content, replied_message=replied_message)
 
         elif self.bot.user in message.mentions:
             prompt = message.clean_content.replace(f"@{self.bot.user.name}", '').strip()
             await self._respond(message, prompt)
-
-        await self.bot.process_commands(message)
 
     async def _handle_clear_reply(self, message: discord.Message) -> None:
         """Xử lý phản hồi đồng ý hoặc không đồng ý của Chỉ huy Kett đối với yêu cầu !clear."""
@@ -504,11 +603,103 @@ class Chat(commands.Cog):
 
         await message.reply("Chỉ huy vui lòng reply `đồng ý` hoặc `không đồng ý` vào tin nhắn trên giúp em nhé ạ!")
 
-    @commands.command(name='ask')
+    @commands.hybrid_command(name='ask')
     async def ask(self, ctx, *, content: str):
-        await self._respond(ctx.message, content)
+        """Trò chuyện trực tiếp với LuLu."""
+        if ctx.interaction:
+            await ctx.defer()
+            await self._respond(ctx.message, content, reply_ctx=ctx)
+        else:
+            await self._respond(ctx.message, content)
 
-    @commands.command(name='clear', aliases=['cleardata', 'reset'])
+    @commands.hybrid_group(name='memo', fallback='view')
+    async def memo_group(self, ctx: commands.Context, member: discord.Member | None = None):
+        """Xem danh sách ghi nhớ của bản thân hoặc thành viên khác (dành cho Chỉ huy)."""
+        target = member or ctx.author
+        if target.id != ctx.author.id and not self._is_commander(ctx.author):
+            await ctx.reply("Chỉ có Chỉ huy Kett mới xem được hồ sơ ghi nhớ của người khác ạ.")
+            return
+
+        mem = await asyncio.to_thread(db.get_user_memory, str(target.id))
+        notes = (mem.get("notes") or "").strip() if mem else ""
+        if not notes:
+            await ctx.reply(f"**{target.display_name}** hiện chưa có ghi nhớ nào ạ.")
+            return
+
+        items = [item.strip() for item in notes.split('|') if item.strip()]
+        lines = [f"`{idx}.` {item}" for idx, item in enumerate(items, start=1)]
+        await ctx.reply(f"**Hồ sơ ghi nhớ của {target.display_name}:**\n" + "\n".join(lines))
+
+    @memo_group.command(name='add')
+    async def memo_add(self, ctx: commands.Context, member: discord.Member, *, note: str):
+        """Thêm một ghi nhớ mới vào hồ sơ thành viên (chỉ Chỉ huy)."""
+        if not self._is_commander(ctx.author):
+            await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền chỉnh sửa hồ sơ ghi nhớ ạ.")
+            return
+        role_type = "commander" if self._is_commander(member) else "member"
+        added, _ = await asyncio.to_thread(db.append_user_note, str(member.id), note, member.display_name, role_type)
+        if added:
+            await ctx.reply(f"Dạ Chỉ huy, em đã thêm ghi nhớ cho **{member.display_name}**: `{note}`")
+        else:
+            await ctx.reply(f"Ghi nhớ này đã tồn tại trong hồ sơ của **{member.display_name}** rồi ạ.")
+
+    @memo_group.command(name='del')
+    async def memo_del(self, ctx: commands.Context, member: discord.Member, index: int):
+        """Xóa một ghi nhớ lẻ theo số thứ tự trong hồ sơ thành viên (chỉ Chỉ huy)."""
+        if not self._is_commander(ctx.author):
+            await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền xóa ghi nhớ ạ.")
+            return
+        ok, removed = await asyncio.to_thread(db.remove_user_note_at, str(member.id), index)
+        if ok:
+            await ctx.reply(f"Dạ Chỉ huy, em đã xóa mục `{index}` (`{removed}`) khỏi hồ sơ của **{member.display_name}**.")
+        else:
+            await ctx.reply(f"Không tìm thấy mục số `{index}` trong hồ sơ của **{member.display_name}**.")
+
+    @memo_group.command(name='set')
+    async def memo_set(self, ctx: commands.Context, member: discord.Member, *, notes: str):
+        """Ghi đè toàn bộ nội dung hồ sơ thành viên (chỉ Chỉ huy)."""
+        if not self._is_commander(ctx.author):
+            await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền cập nhật hồ sơ ghi nhớ ạ.")
+            return
+        role_type = "commander" if self._is_commander(member) else "member"
+        await asyncio.to_thread(db.set_user_notes, str(member.id), member.display_name, notes.strip(), role_type)
+        await ctx.reply(f"Dạ Chỉ huy, em đã cập nhật lại toàn bộ hồ sơ của **{member.display_name}**.")
+
+    @commands.hybrid_group(name='persona', fallback='list')
+    async def persona_group(self, ctx: commands.Context):
+        """Xem danh sách quy tắc ứng xử đặc biệt theo tên nhân vật (chỉ Chỉ huy)."""
+        if not self._is_commander(ctx.author):
+            await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền quản lý quy tắc ứng xử ạ.")
+            return
+        rules = await asyncio.to_thread(db.list_persona_rules)
+        if not rules:
+            await ctx.reply("Hiện chưa có quy tắc ứng xử riêng nào trong cơ sở dữ liệu.")
+            return
+        lines = [f"• **{r['target_name']}**: {r['rule_text']}" for r in rules]
+        await ctx.reply("**Quy tắc ứng xử riêng:**\n" + "\n".join(lines))
+
+    @persona_group.command(name='set')
+    async def persona_set(self, ctx: commands.Context, target_name: str, *, rule_text: str):
+        """Thêm hoặc sửa quy tắc ứng xử riêng cho một tên hiển thị (VD: !persona set Cocoa ...)."""
+        if not self._is_commander(ctx.author):
+            await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền chỉnh sửa quy tắc ứng xử ạ.")
+            return
+        await asyncio.to_thread(db.set_persona_rule, target_name, rule_text)
+        await ctx.reply(f"Dạ Chỉ huy, em đã lưu quy tắc ứng xử riêng cho **{target_name}** rồi ạ.")
+
+    @persona_group.command(name='del')
+    async def persona_del(self, ctx: commands.Context, target_name: str):
+        """Xóa quy tắc ứng xử riêng theo tên hiển thị."""
+        if not self._is_commander(ctx.author):
+            await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền xóa quy tắc ứng xử ạ.")
+            return
+        removed = await asyncio.to_thread(db.delete_persona_rule, target_name)
+        if removed:
+            await ctx.reply(f"Dạ Chỉ huy, em đã xóa quy tắc riêng của **{target_name}**.")
+        else:
+            await ctx.reply(f"Không tìm thấy quy tắc nào cho **{target_name}**.")
+
+    @commands.hybrid_command(name='clear', aliases=['cleardata', 'reset'])
     async def clear_data(self, ctx, *, extra: str = ""):
         session_id = self._get_session_id(ctx.message)
         is_cmd = self._is_commander(ctx.author)

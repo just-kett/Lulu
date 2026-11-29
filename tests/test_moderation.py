@@ -1,0 +1,142 @@
+from datetime import timedelta
+import os
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "bot"))
+
+import discord
+from cogs.moderation import (
+    Moderation,
+    _compile_word_pattern,
+    _extract_emote_targets,
+    _format_batch_reply,
+    _parse_gif_url,
+)
+
+
+class ModerationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bot = MagicMock()
+        self.bot.user = MagicMock(id=999, display_name="LuLu")
+        self.bot.user.display_avatar.url = "https://example.com/avatar.png"
+        self.cog = Moderation(self.bot)
+        self.cog._filter_cache[100] = {
+            "word_patterns": [("ngu", _compile_word_pattern("ngu"))],
+            "emote_ids": {"111222333444555666"},
+            "emote_names": {"toxic"},
+            "unicode_emotes": [("☠", "☠️")],
+            "sticker_ids": {"777888999"},
+            "sticker_names": {"bad sticker"},
+            "gif_keys": {"tenor:123456789", "giphy:xyz987ABC", "file:42000:bad.gif"},
+            "gif_names": {"banned.gif"},
+            "max_warnings": 3,
+            "mute_minutes": 10,
+            "spam_limit": 3,
+            "spam_window": 5,
+            "block_invites": True,
+        }
+
+    def _make_member(self, uid=555, admin=False, is_bot=False):
+        m = MagicMock(spec=discord.Member)
+        m.id = uid
+        m.name = f"user_{uid}"
+        m.display_name = f"User {uid}"
+        m.mention = f"<@{uid}>"
+        m.bot = is_bot
+        m.guild = MagicMock(id=100, owner_id=1)
+        m.guild_permissions = MagicMock(administrator=admin, ban_members=admin)
+        m.timeout = AsyncMock()
+        return m
+
+    def _make_msg(self, content="", stickers=None, atts=None, snap_content="", author=None):
+        msg = MagicMock()
+        msg.guild = MagicMock(id=100, owner_id=1)
+        msg.channel = MagicMock()
+        msg.channel.send = AsyncMock()
+        msg.delete = AsyncMock()
+        msg.author = author or self._make_member()
+        msg.content = content
+        msg.stickers = stickers or []
+        msg.attachments = atts or []
+        msg.embeds = []
+        msg.reference = None
+        if snap_content:
+            msg.message_snapshots = [
+                SimpleNamespace(content=snap_content, stickers=[], attachments=[], embeds=[])
+            ]
+        else:
+            msg.message_snapshots = []
+        return msg
+
+    async def test_word_boundary_and_deobfuscation(self):
+        self.assertIsNone(await self.cog.find_violation(self._make_msg("Xin chào mọi người")))
+        self.assertIsNotNone(await self.cog.find_violation(self._make_msg("đồ ngu")))
+        self.assertIsNotNone(await self.cog.find_violation(self._make_msg("n.g.u quá")))
+        self.assertIsNotNone(await self.cog.find_violation(self._make_msg("ng\u200bu")))
+
+    async def test_invite_blocker_and_forward(self):
+        self.assertIsNotNone(await self.cog.find_violation(self._make_msg("vào discord.gg/abc123 đi")))
+        self.assertIsNotNone(await self.cog.find_violation(self._make_msg(snap_content="https://tenor.com/view/a-123456789")))
+
+    async def test_spam_burst_detection(self):
+        msg = self._make_msg("hello")
+        with patch("cogs.moderation.time.monotonic", side_effect=[10.0, 10.5, 11.0]):
+            self.assertIsNone(await self.cog._check_spam_burst(msg))
+            self.assertIsNone(await self.cog._check_spam_burst(msg))
+            self.assertIn("Spam", await self.cog._check_spam_burst(msg))
+
+    async def test_warn_to_mute_plain_text(self):
+        with patch("cogs.moderation.db.add_warning", side_effect=[1, 3]), \
+             patch("cogs.moderation.db.clear_active_warnings", return_value=3):
+            m1 = self._make_msg("ngu")
+            await self.cog._handle_violation(m1, "word")
+            m1.channel.send.assert_awaited_once_with("Chỉ huy <@555>, đừng có gửi mấy cái biến thái như thế nữa!")
+
+            m3 = self._make_msg("ngu")
+            await self.cog._handle_violation(m3, "word")
+            m3.author.timeout.assert_awaited_once_with(timedelta(minutes=10), reason="Đạt giới hạn 3 lần cảnh cáo (word)")
+            m3.channel.send.assert_awaited_once_with("Em đã khóa mõm chỉ huy <@555> trong 10 phút")
+
+    async def test_batch_emote_and_gif_parsers(self):
+        emotes = _extract_emote_targets("<:a:11111111111111111><a:b:22222222222222222> 🤡💀☠️")
+        self.assertEqual(
+            [v for v, _ in emotes],
+            ["id:11111111111111111", "id:22222222222222222", "unicode:🤡", "unicode:💀", "unicode:☠"],
+        )
+        self.assertEqual(_parse_gif_url("https://tenor.com/view/cat-123456789?hh=200")[0], "tenor:123456789")
+        self.assertEqual(_parse_gif_url("https://media.giphy.com/media/v1.Y2lkPTc5MGI/xyz/giphy.gif")[0], "giphy:xyz")
+        self.assertEqual(len(_format_batch_reply(["x" * 2100])), 1903)
+
+    async def test_reaction_moderation(self):
+        guild = MagicMock(spec=discord.Guild, id=100, owner_id=1)
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.send = AsyncMock()
+        partial_msg = MagicMock()
+        partial_msg.remove_reaction = AsyncMock()
+        channel.get_partial_message.return_value = partial_msg
+        self.bot.get_guild.return_value = guild
+        self.bot.get_channel.return_value = channel
+
+        member = self._make_member()
+        payload = MagicMock(
+            spec=discord.RawReactionActionEvent,
+            guild_id=100,
+            channel_id=200,
+            message_id=300,
+            user_id=555,
+            member=member,
+            emoji=discord.PartialEmoji(name="bad", id=111222333444555666),
+        )
+        with patch("cogs.moderation.db.add_warning", return_value=1):
+            await self.cog.on_raw_reaction_add(payload)
+            partial_msg.remove_reaction.assert_awaited_once()
+            channel.send.assert_awaited_once_with(
+                "Chỉ huy <@555>, đừng có dùng mấy cái emoji biến thái đó để react tin nhắn nữa!"
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

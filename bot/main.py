@@ -36,11 +36,33 @@ class CustomBot(commands.Bot):
             guild = discord.Object(self.testitng_guild_id)
             self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)
+        else:
+            try:
+                await self.tree.sync()
+            except Exception as e:
+                print(f"[LuLu Warning] Không thể đồng bộ Slash Commands: {e}")
 
     async def on_ready(self) -> None:
         activity = discord.CustomActivity(name="𝑻𝒉𝒊𝒔 𝒊𝒔 𝑳𝒖𝒄𝒊𝒂, 𝒕𝒉𝒆 𝑮𝒓𝒂𝒚 𝑹𝒂𝒗𝒆𝒏 𝑪𝒂𝒑𝒕𝒂𝒊𝒏.")
         await self.change_presence(status=discord.Status.online, activity=activity)
         print(f"LuLu đã sẵn sàng: {self.user} (ID: {self.user.id})")
+
+    async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
+        if isinstance(error, commands.CommandNotFound):
+            return
+        if isinstance(error, commands.MissingRequiredArgument):
+            await ctx.reply(f"Thiếu tham số `{error.param.name}`. Vui lòng kiểm tra lại cú pháp lệnh nhé ạ.")
+            return
+        if isinstance(error, commands.MemberNotFound):
+            await ctx.reply("Không tìm thấy thành viên được nhắc tới trong máy chủ này ạ.")
+            return
+        if isinstance(error, commands.BadArgument):
+            await ctx.reply("Tham số nhập vào chưa đúng định dạng ạ.")
+            return
+        if isinstance(error, commands.MissingPermissions):
+            await ctx.reply("Bạn không đủ quyền để thực hiện lệnh này ạ.")
+            return
+        print(f"[LuLu Command Error] {ctx.command}: {error}")
 
 async def main():
     logger = logging.getLogger('discord')
@@ -62,6 +84,7 @@ async def main():
         exts = ['cogs.moderation', 'cogs.chat']
         intents = discord.Intents.default()
         intents.message_content = True
+        intents.members = True
         async with CustomBot(
             commands.when_mentioned_or("!"),
             web_client=our_client,

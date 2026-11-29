@@ -148,12 +148,42 @@ def init_db() -> None:
                 guild_id TEXT PRIMARY KEY,
                 max_warnings INT DEFAULT 3,
                 mute_minutes INT DEFAULT 10,
+                spam_limit INT DEFAULT 6,
+                spam_window INT DEFAULT 5,
+                block_invites BOOLEAN DEFAULT FALSE,
                 updated_at TIMESTAMPTZ DEFAULT now()
             )
             """
         )
         conn.execute(
             "ALTER TABLE guild_mod_settings ADD COLUMN IF NOT EXISTS mute_minutes INT DEFAULT 10;"
+        )
+        conn.execute(
+            "ALTER TABLE guild_mod_settings ADD COLUMN IF NOT EXISTS spam_limit INT DEFAULT 6;"
+        )
+        conn.execute(
+            "ALTER TABLE guild_mod_settings ADD COLUMN IF NOT EXISTS spam_window INT DEFAULT 5;"
+        )
+        conn.execute(
+            "ALTER TABLE guild_mod_settings ADD COLUMN IF NOT EXISTS block_invites BOOLEAN DEFAULT FALSE;"
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS persona_rules (
+                target_name TEXT PRIMARY KEY,
+                rule_text TEXT NOT NULL,
+                updated_at TIMESTAMPTZ DEFAULT now()
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO persona_rules (target_name, rule_text)
+            VALUES (%s, %s)
+            ON CONFLICT (target_name) DO NOTHING
+            """,
+            ("cocoa", "Đây là đàn anh đáng kính của bạn và bạn rất quý anh ấy"),
         )
 
 
@@ -556,3 +586,138 @@ def set_guild_mute_minutes(guild_id: str, mute_minutes: int) -> None:
             """,
             (guild_id, clamped),
         )
+
+
+def get_guild_mod_settings(guild_id: str) -> dict:
+    """Lấy toàn bộ cấu hình quản trị của một server trong một lần truy vấn."""
+    with _db_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT max_warnings, mute_minutes, spam_limit, spam_window, block_invites
+            FROM guild_mod_settings
+            WHERE guild_id = %s
+            """,
+            (guild_id,),
+        ).fetchone()
+    if not row:
+        return {
+            "max_warnings": 3,
+            "mute_minutes": 10,
+            "spam_limit": 6,
+            "spam_window": 5,
+            "block_invites": False,
+        }
+    return {
+        "max_warnings": int(row[0]) if row[0] and row[0] >= 1 else 3,
+        "mute_minutes": int(row[1]) if row[1] and row[1] >= 1 else 10,
+        "spam_limit": int(row[2]) if row[2] is not None else 6,
+        "spam_window": int(row[3]) if row[3] and row[3] >= 1 else 5,
+        "block_invites": bool(row[4]),
+    }
+
+
+def set_guild_antispam(guild_id: str, spam_limit: int, spam_window: int) -> None:
+    """Cập nhật cấu hình chống spam (spam_limit=0 để tắt)."""
+    clean_limit = max(0, min(50, spam_limit))
+    clean_window = max(1, min(60, spam_window))
+    with _db_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO guild_mod_settings (guild_id, spam_limit, spam_window, updated_at)
+            VALUES (%s, %s, %s, now())
+            ON CONFLICT (guild_id) DO UPDATE SET
+                spam_limit = EXCLUDED.spam_limit,
+                spam_window = EXCLUDED.spam_window,
+                updated_at = now()
+            """,
+            (guild_id, clean_limit, clean_window),
+        )
+
+
+def set_guild_block_invites(guild_id: str, enabled: bool) -> None:
+    """Bật hoặc tắt tự động chặn link mời Discord."""
+    with _db_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO guild_mod_settings (guild_id, block_invites, updated_at)
+            VALUES (%s, %s, now())
+            ON CONFLICT (guild_id) DO UPDATE SET
+                block_invites = EXCLUDED.block_invites,
+                updated_at = now()
+            """,
+            (guild_id, enabled),
+        )
+
+
+def remove_user_note_at(user_id: str, index_1based: int) -> tuple[bool, str]:
+    """Xóa một ghi chú lẻ theo số thứ tự (bắt đầu từ 1) trong hồ sơ user_memories."""
+    with _db_conn() as conn:
+        row = conn.execute(
+            "SELECT notes FROM user_memories WHERE user_id = %s",
+            (user_id,),
+        ).fetchone()
+        if not row or not row[0]:
+            return False, ""
+        items = [item.strip() for item in row[0].split('|') if item.strip()]
+        if index_1based < 1 or index_1based > len(items):
+            return False, row[0]
+        removed = items.pop(index_1based - 1)
+        new_notes = " | ".join(items)
+        conn.execute(
+            "UPDATE user_memories SET notes = %s, updated_at = now() WHERE user_id = %s",
+            (new_notes, user_id),
+        )
+        return True, removed
+
+
+def get_persona_rule(target_name: str) -> str | None:
+    """Tìm quy tắc ứng xử đặc biệt theo tên hiển thị (không phân biệt hoa thường)."""
+    key = target_name.strip().lower()
+    if not key:
+        return None
+    with _db_conn() as conn:
+        row = conn.execute(
+            "SELECT rule_text FROM persona_rules WHERE target_name = %s",
+            (key,),
+        ).fetchone()
+    return row[0] if row else None
+
+
+def set_persona_rule(target_name: str, rule_text: str) -> None:
+    key = target_name.strip().lower()
+    with _db_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO persona_rules (target_name, rule_text, updated_at)
+            VALUES (%s, %s, now())
+            ON CONFLICT (target_name) DO UPDATE SET
+                rule_text = EXCLUDED.rule_text,
+                updated_at = now()
+            """,
+            (key, rule_text.strip()),
+        )
+
+
+def delete_persona_rule(target_name: str) -> bool:
+    key = target_name.strip().lower()
+    with _db_conn() as conn:
+        cur = conn.execute("DELETE FROM persona_rules WHERE target_name = %s", (key,))
+        return cur.rowcount > 0
+
+
+def list_persona_rules() -> list[dict]:
+    with _db_conn() as conn:
+        rows = conn.execute(
+            "SELECT target_name, rule_text FROM persona_rules ORDER BY target_name ASC"
+        ).fetchall()
+    return [{"target_name": r[0], "rule_text": r[1]} for r in rows]
+
+
+def health_check() -> bool:
+    """Kiểm tra kết nối PostgreSQL còn hoạt động."""
+    try:
+        with _db_conn() as conn:
+            conn.execute("SELECT 1")
+        return True
+    except Exception:
+        return False

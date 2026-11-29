@@ -32,8 +32,24 @@ def ask_llm(
     prompt: str,
     history: list[dict] | None = None,
     extra_instruction: str | None = None,
+    images: list[tuple[bytes, str]] | None = None,
 ) -> str:
-    contents = _to_contents(history) if history else prompt
+    if history:
+        contents = _to_contents(history)
+    else:
+        contents = [types.Content(role="user", parts=[types.Part(text=prompt or "...")])]
+
+    if images and contents:
+        image_parts = [
+            types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
+            for img_bytes, mime_type in images
+        ]
+        last = contents[-1]
+        contents[-1] = types.Content(
+            role=last.role,
+            parts=list(last.parts) + image_parts,
+        )
+
     sys_instruction = system_prompt or ""
     if extra_instruction:
         sys_instruction = f"{sys_instruction}\n\n{extra_instruction}".strip()
@@ -42,10 +58,14 @@ def ask_llm(
         model="gemini-flash-lite-latest",
         contents=contents,
         config=types.GenerateContentConfig(
-            system_instruction=sys_instruction
-        )
+            system_instruction=sys_instruction,
+            max_output_tokens=1500,
+        ),
     )
-    return output.text or ""
+    try:
+        return (output.text or "").strip()
+    except ValueError:
+        return ""
 
 
 def condense_memories(existing_notes: str) -> str:
