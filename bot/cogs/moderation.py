@@ -585,10 +585,10 @@ class Moderation(BaseCog):
 
     @commands.hybrid_command(name='modhelp')
     async def mod_help(self, ctx: commands.Context):
-        """Hiển thị hướng dẫn các lệnh quản trị của LuLu."""
+        """Hiển thị hướng dẫn đầy đủ các lệnh quản trị, trí nhớ và AI của LuLu."""
         embed = discord.Embed(
-            title="Bảng lệnh Quản trị",
-            description="Tự động xóa tin nhắn vi phạm, nhắc nhở trực tiếp và Mute khi vượt ngưỡng.",
+            title="Bảng lệnh Quản trị & Trí nhớ LuLu",
+            description="Tự động kiểm duyệt nội dung, cảnh cáo/Mute khi vượt ngưỡng và quản lý trí nhớ AI.",
             color=discord.Color.teal(),
         )
         if self.bot.user:
@@ -598,40 +598,49 @@ class Moderation(BaseCog):
             name="Bộ lọc nội dung cấm",
             value=(
                 "`!banword` / `!unbanword <từ>` — Thêm, gỡ từ cấm\n"
-                "`!banemote` / `!unbanemote <emote>` — Thêm, gỡ emote cấm\n"
-                "`!bansticker` / `!unbansticker [ID/tên]` — Thêm, gỡ sticker (có thể reply)\n"
-                "`!bangif` / `!unbangif [link/tên]` — Thêm, gỡ GIF (có thể reply)\n"
+                "`!banemote` / `!unbanemote [emote/reply]` — Thêm, gỡ nhiều emote cấm\n"
+                "`!bansticker` / `!unbansticker [ID/tên/reply]` — Thêm, gỡ sticker cấm\n"
+                "`!bangif` / `!unbangif [link/file/reply]` — Thêm, gỡ GIF cấm\n"
                 "`!banlist` — Xem toàn bộ danh sách cấm và cấu hình"
             ),
             inline=False,
         )
         embed.add_field(
-            name="Cảnh cáo & Bảo vệ",
+            name="Cảnh cáo & Tự động bảo vệ",
             value=(
                 "`!warn @user [lý do]` — Cảnh cáo\n"
                 "`!warns [@user]` — Xem cảnh cáo\n"
                 "`!clearwarn @user` — Xóa cảnh cáo\n"
-                "`!maxwarn [số]` — Ngưỡng Mute\n"
-                "`!mutetime [phút]` — Thời gian Mute\n"
-                "`!antispam [tin] [s]` — Chống spam\n"
+                "`!maxwarn [1-20]` — Ngưỡng tự Mute\n"
+                "`!mutetime [1-40320]` — Thời gian Mute (phút)\n"
+                "`!antispam [2-50] [1-60s] | off` — Chống spam\n"
                 "`!blockinvites [on/off]` — Chặn link mời"
             ),
             inline=True,
         )
         embed.add_field(
-            name="Xử lý trực tiếp",
+            name="Xử lý thành viên & Kênh",
             value=(
-                "`!mute @user [phút]` — Mute\n"
+                "`!mute @user [phút] [lý do]` — Mute\n"
                 "`!unmute @user` — Gỡ Mute\n"
                 "`!ban @user [lý do]` — Ban\n"
                 "`!unban <ID>` — Gỡ Ban\n"
                 "`!purge <1-100>` — Xóa tin nhắn\n"
-                "`!memo [@user]` — Xem/sửa ghi nhớ\n"
-                "`!persona` — Quy tắc ứng xử"
+                "`!modhelp` — Hiển thị bảng lệnh"
             ),
             inline=True,
         )
-        embed.set_footer(text="Hỗ trợ cả !lệnh, /lệnh và @LuLu  |  Yêu cầu quyền Quản trị viên hoặc Chỉ huy")
+        embed.add_field(
+            name="Rule cho thành viên",
+            value=(
+                "`!memo [view] [@user]` — Xem hồ sơ ghi nhớ\n"
+                "`!memo add @user <nội dung>` | `del @user <số>` | `set @user <nội dung>` — Sửa ghi nhớ (Chỉ huy)\n"
+                "`!persona [list]` | `set \"<tên>\" <quy tắc>` | `del \"<tên>\"` — Quy tắc ứng xử theo tên (Chỉ huy)\n"
+                "`!clear [@user | ID | all]` — Xóa lịch sử & ghi nhớ (alias: `cleardata`, `reset`; thành viên cần Chỉ huy duyệt)"
+            ),
+            inline=False,
+        )
+        embed.set_footer(text="Hỗ trợ cả !lệnh, /lệnh và @LuLu")
         await ctx.reply(embed=embed)
 
 

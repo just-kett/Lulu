@@ -137,6 +137,20 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
                 "Chỉ huy <@555>, đừng có dùng mấy cái emoji biến thái đó để react tin nhắn nữa!"
             )
 
+    async def test_mod_help_embed_contains_current_commands(self):
+        ctx = MagicMock()
+        ctx.reply = AsyncMock()
+        await self.cog.mod_help.callback(self.cog, ctx)
+        ctx.reply.assert_awaited_once()
+        embed = ctx.reply.call_args.kwargs["embed"]
+        self.assertLessEqual(len(embed), 6000)
+        for field in embed.fields:
+            self.assertLessEqual(len(field.value), 1024)
+        all_text = "\n".join(f.value for f in embed.fields)
+        for cmd in ("!banword", "!banemote", "!bansticker", "!bangif", "!banlist", "!antispam", "!blockinvites", "!purge", "!modhelp", "!memo", "!persona", "!clear"):
+            self.assertIn(cmd, all_text)
+        self.assertNotIn("!ask", all_text)
+
 
 if __name__ == "__main__":
     unittest.main()

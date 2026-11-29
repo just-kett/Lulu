@@ -290,15 +290,6 @@ class Chat(BaseCog):
             prompt = message.clean_content.replace(f"@{self.bot.user.name}", '').strip()
             await self._respond(message, prompt, replied_message=replied_message)
 
-    @commands.hybrid_command(name='ask')
-    async def ask(self, ctx: commands.Context, *, content: str):
-        """Trò chuyện trực tiếp với LuLu."""
-        if ctx.interaction:
-            await ctx.defer()
-            await self._respond(ctx.message, content, reply_ctx=ctx)
-        else:
-            await self._respond(ctx.message, content)
-
     @commands.hybrid_group(name='memo', fallback='view')
     async def memo_group(self, ctx: commands.Context, member: discord.Member | None = None):
         """Xem danh sách ghi nhớ của bản thân hoặc thành viên khác (dành cho Chỉ huy)."""
