@@ -1,5 +1,8 @@
 import asyncio
+import ipaddress
 import re
+import urllib.parse
+import aiohttp
 import discord
 
 from data import db
@@ -9,6 +12,39 @@ MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_IMAGES_PER_REQUEST = 1
 SUPPORTED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"}
 SUPPORTED_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+URL_RE = re.compile(r'https?://[^\s<>()]+', re.IGNORECASE)
+
+
+def _infer_mime_from_name(name: str) -> str | None:
+    lower = (name or "").split("?", 1)[0].split("#", 1)[0].lower()
+    if lower.endswith(".png"):
+        return "image/png"
+    if lower.endswith(".webp"):
+        return "image/webp"
+    if lower.endswith(".gif"):
+        return "image/gif"
+    if lower.endswith((".jpg", ".jpeg")):
+        return "image/jpeg"
+    return None
+
+
+def _is_safe_public_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host == "localhost" or host.endswith((".local", ".internal")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            return False
+    except ValueError:
+        pass
+    return True
 
 
 def split_discord_message(text: str, limit: int = 1950) -> list[str]:
@@ -89,6 +125,10 @@ class MemoryService:
                 if getattr(prev_msg.author, "bot", False) or prev_msg.author == self.bot.user:
                     continue
                 content = prev_msg.clean_content.strip()
+                stickers = self.extract_sticker_labels(prev_msg)
+                if stickers:
+                    sticker_tag = f"[Sticker: {', '.join(stickers)}]"
+                    content = f"{content} {sticker_tag}".strip()
                 if content and not content.startswith(("!", "/", ".")):
                     recent_chats.append(f"[{prev_msg.author.display_name}]: {content}")
         except Exception:
@@ -179,18 +219,54 @@ class MemoryService:
         )
 
     @staticmethod
-    async def extract_images(
-        message: discord.Message,
-        replied_message: discord.Message | None = None,
-    ) -> list[tuple[bytes, str]]:
-        candidates = list(getattr(message, "attachments", []) or [])
-        if not candidates and replied_message is not None:
-            candidates = list(getattr(replied_message, "attachments", []) or [])
+    def extract_sticker_labels(message: discord.Message | None) -> list[str]:
+        if message is None:
+            return []
+        return [s.name for s in (getattr(message, "stickers", None) or []) if getattr(s, "name", None)]
 
-        images: list[tuple[bytes, str]] = []
-        for att in candidates:
-            if len(images) >= MAX_IMAGES_PER_REQUEST:
-                break
+    async def _fetch_image_from_url(self, url: str) -> tuple[bytes, str] | None:
+        if not _is_safe_public_url(url):
+            return None
+
+        shared_client = getattr(self.bot, "web_client", None)
+        owns_client = shared_client is None or getattr(shared_client, "closed", False)
+        session = aiohttp.ClientSession() if owns_client else shared_client
+        timeout = aiohttp.ClientTimeout(total=5)
+        try:
+            async with session.get(url, timeout=timeout, allow_redirects=True) as resp:
+                if resp.status != 200 or not _is_safe_public_url(str(resp.url)):
+                    return None
+                if resp.content_length and resp.content_length > MAX_IMAGE_BYTES:
+                    return None
+
+                raw_ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if raw_ctype == "image/jpg":
+                    raw_ctype = "image/jpeg"
+                mime = raw_ctype if raw_ctype in SUPPORTED_IMAGE_TYPES else None
+                if mime is None and raw_ctype in ("", "application/octet-stream", "binary/octet-stream"):
+                    mime = _infer_mime_from_name(str(resp.url))
+                if mime is None:
+                    return None
+
+                buf = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    buf.extend(chunk)
+                    if len(buf) > MAX_IMAGE_BYTES:
+                        return None
+                if buf:
+                    return bytes(buf), mime
+        except Exception:
+            return None
+        finally:
+            if owns_client:
+                await session.close()
+        return None
+
+    async def _extract_visual_from_message(self, msg: discord.Message | None) -> tuple[bytes, str] | None:
+        if msg is None:
+            return None
+
+        for att in getattr(msg, "attachments", []) or []:
             ctype = (getattr(att, "content_type", "") or "").split(";", 1)[0].strip().lower()
             fname = (getattr(att, "filename", "") or "").lower()
             size = getattr(att, "size", 0) or 0
@@ -198,22 +274,62 @@ class MemoryService:
                 continue
             if ctype not in SUPPORTED_IMAGE_TYPES and not fname.endswith(SUPPORTED_IMAGE_EXTS):
                 continue
-            if ctype not in SUPPORTED_IMAGE_TYPES:
-                if fname.endswith(".png"):
-                    ctype = "image/png"
-                elif fname.endswith(".webp"):
-                    ctype = "image/webp"
-                elif fname.endswith(".gif"):
-                    ctype = "image/gif"
-                else:
-                    ctype = "image/jpeg"
-            elif ctype == "image/jpg":
+            if ctype == "image/jpg":
                 ctype = "image/jpeg"
-
+            elif ctype not in SUPPORTED_IMAGE_TYPES:
+                ctype = _infer_mime_from_name(fname) or "image/jpeg"
             try:
                 data = await att.read()
-                if data:
-                    images.append((data, ctype))
+                if data and len(data) <= MAX_IMAGE_BYTES:
+                    return data, ctype
             except Exception:
                 continue
-        return images
+
+        for sticker in getattr(msg, "stickers", []) or []:
+            fmt = getattr(sticker, "format", None)
+            if fmt == discord.StickerFormatType.lottie:
+                continue
+            mime = "image/gif" if fmt == discord.StickerFormatType.gif else "image/png"
+            try:
+                data = await sticker.read()
+                if data and len(data) <= MAX_IMAGE_BYTES:
+                    return data, mime
+            except Exception:
+                sticker_url = getattr(sticker, "url", None)
+                if sticker_url:
+                    fetched = await self._fetch_image_from_url(sticker_url)
+                    if fetched:
+                        return fetched
+
+        embed_urls: list[str] = []
+        for emb in getattr(msg, "embeds", []) or []:
+            for attr in ("image", "thumbnail"):
+                media = getattr(emb, attr, None)
+                media_url = getattr(media, "url", None) if media else None
+                if media_url and media_url not in embed_urls:
+                    embed_urls.append(media_url)
+
+        for emb_url in embed_urls:
+            fetched = await self._fetch_image_from_url(emb_url)
+            if fetched:
+                return fetched
+
+        content = getattr(msg, "content", "") or ""
+        for raw_url in URL_RE.findall(content):
+            clean_url = raw_url.strip("<>").rstrip(".,!?)")
+            if _infer_mime_from_name(clean_url):
+                fetched = await self._fetch_image_from_url(clean_url)
+                if fetched:
+                    return fetched
+
+        return None
+
+    async def extract_images(
+        self,
+        message: discord.Message,
+        replied_message: discord.Message | None = None,
+    ) -> list[tuple[bytes, str]]:
+        visual = await self._extract_visual_from_message(message)
+        if visual is None and replied_message is not None:
+            visual = await self._extract_visual_from_message(replied_message)
+        return [visual] if visual is not None else []

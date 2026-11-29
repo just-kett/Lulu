@@ -46,12 +46,33 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_extract_images_single_12mb_limit(self):
         self.assertEqual(MAX_IMAGE_BYTES, 12 * 1024 * 1024)
+        mem = MemoryService(MagicMock(web_client=None))
         too_big = MagicMock(content_type="image/png", filename="big.png", size=13 * 1024 * 1024, read=AsyncMock(return_value=b"x"))
         ok_one = MagicMock(content_type="image/png", filename="ok1.png", size=11 * 1024 * 1024, read=AsyncMock(return_value=b"img1"))
         ok_two = MagicMock(content_type="image/jpeg", filename="ok2.jpg", size=1024, read=AsyncMock(return_value=b"img2"))
-        msg = MagicMock(attachments=[too_big, ok_one, ok_two])
-        imgs = await MemoryService.extract_images(msg)
+        msg = MagicMock(attachments=[too_big, ok_one, ok_two], stickers=[], embeds=[], content="")
+        imgs = await mem.extract_images(msg)
         self.assertEqual(imgs, [(b"img1", "image/png")])
+
+    async def test_extract_images_sticker_and_gif_embed(self):
+        mem = MemoryService(MagicMock(web_client=None))
+
+        png_sticker = SimpleNamespace(format=discord.StickerFormatType.png, name="Happy", read=AsyncMock(return_value=b"stk"))
+        lottie_sticker = SimpleNamespace(format=discord.StickerFormatType.lottie, name="Wumpus", read=AsyncMock(return_value=b"{}"))
+
+        msg_png_stk = MagicMock(attachments=[], stickers=[png_sticker], embeds=[], content="")
+        self.assertEqual(await mem.extract_images(msg_png_stk), [(b"stk", "image/png")])
+
+        msg_lottie = MagicMock(attachments=[], stickers=[lottie_sticker], embeds=[], content="")
+        self.assertEqual(await mem.extract_images(msg_lottie), [])
+        self.assertEqual(mem.extract_sticker_labels(msg_lottie), ["Wumpus"])
+
+        gif_embed = SimpleNamespace(image=None, thumbnail=SimpleNamespace(url="https://media.tenor.com/abc/cat.gif"))
+        msg_gif = MagicMock(attachments=[], stickers=[], embeds=[gif_embed], content="https://tenor.com/view/cat-1")
+        with patch.object(mem, "_fetch_image_from_url", new_callable=AsyncMock, return_value=(b"GIF89a", "image/gif")) as mock_fetch:
+            imgs = await mem.extract_images(msg_gif)
+            mock_fetch.assert_awaited_once_with("https://media.tenor.com/abc/cat.gif")
+            self.assertEqual(imgs, [(b"GIF89a", "image/gif")])
 
     def test_db_pool_and_note_removal(self):
         fake_conn = MagicMock()

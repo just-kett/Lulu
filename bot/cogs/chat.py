@@ -147,8 +147,18 @@ class Chat(BaseCog):
         print(f"[LuLu Debug] Session: {session_id} | Người nói: {author_name} ({'Chỉ huy' if is_cmd else 'Thành viên'}) | Emote: {len(emoji_mention_map)}")
 
         images = await self.memory.extract_images(message, replied_message=replied_message)
+        msg_stickers = self.memory.extract_sticker_labels(message)
+        rep_stickers = (
+            self.memory.extract_sticker_labels(replied_message)
+            if replied_message and not msg_stickers
+            else []
+        )
         clean_user_prompt = re.sub(r'<a?:([a-zA-Z0-9_]+):[^>]*>', r':\1:', formatted_prompt)
-        if images and not prompt.strip():
+        if msg_stickers:
+            clean_user_prompt = f"{clean_user_prompt} [Đã gửi sticker: {', '.join(msg_stickers)}]".strip()
+        elif rep_stickers:
+            clean_user_prompt = f"{clean_user_prompt} [Sticker được nhắc tới: {', '.join(rep_stickers)}]".strip()
+        elif images and not prompt.strip():
             clean_user_prompt = f"{clean_user_prompt} [Đã gửi kèm ảnh]".strip()
 
         history = await asyncio.to_thread(db.load_history, session_id)
@@ -265,18 +275,20 @@ class Chat(BaseCog):
             await self.approvals.handle_reply(message, self.is_commander)
             return
 
-        if "hey lucia" in message.content.lower() or "hey lulu" in message.content.lower():
-            await self._respond(message, message.content)
-        elif message.reference and message.reference.message_id:
+        replied_message = None
+        if message.reference and message.reference.message_id:
             try:
                 replied_message = await message.channel.fetch_message(message.reference.message_id)
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                return
-            if replied_message.author == self.bot.user:
-                await self._respond(message, message.content, replied_message=replied_message)
+                replied_message = None
+
+        if "hey lucia" in message.content.lower() or "hey lulu" in message.content.lower():
+            await self._respond(message, message.content, replied_message=replied_message)
+        elif replied_message and replied_message.author == self.bot.user:
+            await self._respond(message, message.content, replied_message=replied_message)
         elif self.bot.user in message.mentions:
             prompt = message.clean_content.replace(f"@{self.bot.user.name}", '').strip()
-            await self._respond(message, prompt)
+            await self._respond(message, prompt, replied_message=replied_message)
 
     @commands.hybrid_command(name='ask')
     async def ask(self, ctx: commands.Context, *, content: str):
