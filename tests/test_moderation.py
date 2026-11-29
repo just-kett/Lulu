@@ -83,7 +83,7 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_spam_burst_detection(self):
         msg = self._make_msg("hello")
-        with patch("cogs.moderation.time.monotonic", side_effect=[10.0, 10.5, 11.0]):
+        with patch("moderation.engine.time.monotonic", side_effect=[10.0, 10.5, 11.0]):
             self.assertIsNone(await self.cog._check_spam_burst(msg))
             self.assertIsNone(await self.cog._check_spam_burst(msg))
             self.assertIn("Spam", await self.cog._check_spam_burst(msg))

@@ -88,9 +88,9 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
         ctx.reply = AsyncMock(return_value=MagicMock(id=777))
 
         fake_now = [1000.0]
-        with patch("cogs.chat.time.monotonic", side_effect=lambda: fake_now[0]), \
-             patch("cogs.chat.db.clear_history") as mock_ch, \
-             patch("cogs.chat.db.reset_user_memory") as mock_rm:
+        with patch("chat.approval.time.monotonic", side_effect=lambda: fake_now[0]), \
+             patch("chat.approval.db.clear_history") as mock_ch, \
+             patch("chat.approval.db.reset_user_memory") as mock_rm:
             await cog.clear_data.callback(cog, ctx)
             reply_msg = MagicMock(guild=ctx.guild, author=cmd, content="đồng ý", reference=SimpleNamespace(message_id=777), reply=AsyncMock())
             await cog.on_message(reply_msg)
