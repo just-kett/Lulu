@@ -640,7 +640,7 @@ class Moderation(BaseCog):
             ),
             inline=False,
         )
-        embed.set_footer(text="Hỗ trợ cả !lệnh, /lệnh và @LuLu")
+        embed.set_footer(text="Hỗ trợ cả !lệnh và /lệnh")
         await ctx.reply(embed=embed)
 
 

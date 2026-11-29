@@ -87,7 +87,7 @@ async def main() -> None:
         intents.message_content = True
         intents.members = True
         async with CustomBot(
-            commands.when_mentioned_or("!"),
+            "!",
             config=config,
             web_client=our_client,
             initial_extentions=["cogs.moderation", "cogs.chat"],

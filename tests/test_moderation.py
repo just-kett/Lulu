@@ -150,6 +150,23 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
         for cmd in ("!banword", "!banemote", "!bansticker", "!bangif", "!banlist", "!antispam", "!blockinvites", "!purge", "!modhelp", "!memo", "!persona", "!clear"):
             self.assertIn(cmd, all_text)
         self.assertNotIn("!ask", all_text)
+        self.assertEqual(embed.footer.text, "Hỗ trợ cả !lệnh và /lệnh")
+
+    async def test_mention_is_not_command_prefix(self):
+        from main import CustomBot
+        from config import BotConfig
+
+        cfg = BotConfig(
+            discord_token="t",
+            database_url="postgresql://x",
+            llm_api_key="k",
+            system_prompt="",
+            commander_id=1,
+            emoji_guild_id=None,
+        )
+        bot = CustomBot("!", config=cfg, web_client=MagicMock(), initial_extentions=[], intents=discord.Intents.default())
+        self.assertEqual(bot.command_prefix, "!")
+        await bot.close()
 
 
 if __name__ == "__main__":
