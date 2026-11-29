@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "bot"))
 
 import discord
+from chat.memory import MAX_IMAGE_BYTES, MemoryService
 from cogs.chat import Chat, _split_discord_message
 from data import db
 from gemini.serv import _to_contents, ask_llm
@@ -42,6 +43,15 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ans, "Đây là mèo ạ!")
             sent_contents = mock_gen.call_args.kwargs["contents"]
             self.assertEqual(len(sent_contents[-1].parts), 2)
+
+    async def test_extract_images_single_12mb_limit(self):
+        self.assertEqual(MAX_IMAGE_BYTES, 12 * 1024 * 1024)
+        too_big = MagicMock(content_type="image/png", filename="big.png", size=13 * 1024 * 1024, read=AsyncMock(return_value=b"x"))
+        ok_one = MagicMock(content_type="image/png", filename="ok1.png", size=11 * 1024 * 1024, read=AsyncMock(return_value=b"img1"))
+        ok_two = MagicMock(content_type="image/jpeg", filename="ok2.jpg", size=1024, read=AsyncMock(return_value=b"img2"))
+        msg = MagicMock(attachments=[too_big, ok_one, ok_two])
+        imgs = await MemoryService.extract_images(msg)
+        self.assertEqual(imgs, [(b"img1", "image/png")])
 
     def test_db_pool_and_note_removal(self):
         fake_conn = MagicMock()

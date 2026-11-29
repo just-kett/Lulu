@@ -5,7 +5,8 @@ import discord
 from data import db
 from gemini.serv import condense_memories
 
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_IMAGES_PER_REQUEST = 1
 SUPPORTED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"}
 SUPPORTED_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 
@@ -188,7 +189,7 @@ class MemoryService:
 
         images: list[tuple[bytes, str]] = []
         for att in candidates:
-            if len(images) >= 3:
+            if len(images) >= MAX_IMAGES_PER_REQUEST:
                 break
             ctype = (getattr(att, "content_type", "") or "").split(";", 1)[0].strip().lower()
             fname = (getattr(att, "filename", "") or "").lower()
