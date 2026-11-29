@@ -20,7 +20,7 @@ class BotConfig:
     system_prompt: str
     commander_id: int | None
     emoji_guild_id: int | None
-    default_status: str = "<a:lucia_cheeks:1572331111118540970>𝑻𝒉𝒊𝒔 𝒊𝒔 𝑳𝒖𝒄𝒊𝒂, 𝒕𝒉𝒆 𝑮𝒓𝒂𝒚 𝑹𝒂𝒗𝒆𝒏 𝑪𝒂𝒑𝒕𝒂𝒊𝒏."
+    default_status: str = "𝑻𝒉𝒊𝒔 𝒊𝒔 𝑳𝒖𝒄𝒊𝒂, 𝒕𝒉𝒆 𝑮𝒓𝒂𝒚 𝑹𝒂𝒗𝒆𝒏 𝑪𝒂𝒑𝒕𝒂𝒊𝒏."
 
     @classmethod
     def from_env(cls) -> "BotConfig":
