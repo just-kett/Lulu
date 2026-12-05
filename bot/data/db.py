@@ -106,16 +106,21 @@ def clear_all_memory_and_history() -> tuple[int, int]:
     return memories.clear_all()
 
 
-def get_persona_rule(target_name: str) -> str | None:
-    return memories.get_persona_rule(target_name)
+def get_persona_rule(target_name: str, user_id: str | None = None) -> str | None:
+    return memories.get_persona_rule(target_name, user_id=user_id)
 
 
-def set_persona_rule(target_name: str, rule_text: str) -> None:
-    memories.set_persona_rule(target_name, rule_text)
+def set_persona_rule(
+    target_name: str,
+    rule_text: str,
+    user_id: str | None = None,
+    display_label: str = "",
+) -> None:
+    memories.set_persona_rule(target_name, rule_text, user_id=user_id, display_label=display_label)
 
 
-def delete_persona_rule(target_name: str) -> bool:
-    return memories.delete_persona_rule(target_name)
+def delete_persona_rule(target_name: str, user_id: str | None = None) -> bool:
+    return memories.delete_persona_rule(target_name, user_id=user_id)
 
 
 def list_persona_rules() -> list[dict]:

@@ -243,33 +243,52 @@ class MemoryRepository(BaseRepository):
             mem_cur = conn.execute("DELETE FROM user_memories")
             return msg_cur.rowcount, mem_cur.rowcount
 
-    def get_persona_rule(self, target_name: str) -> str | None:
-        key = target_name.strip().lower()
-        if not key:
+    @staticmethod
+    def _persona_key(target: str, user_id: str | None = None) -> str:
+        if user_id and str(user_id).strip():
+            return f"id:{str(user_id).strip()}"
+        return target.strip().lower()
+
+    def get_persona_rule(self, target_name: str, user_id: str | None = None) -> str | None:
+        id_key = f"id:{str(user_id).strip()}" if user_id and str(user_id).strip() else None
+        name_key = (target_name or "").strip().lower()
+        keys = [k for k in (id_key, name_key) if k]
+        if not keys:
             return None
         with self.pool.connection() as conn:
-            row = conn.execute(
-                "SELECT rule_text FROM persona_rules WHERE target_name = %s",
-                (key,),
-            ).fetchone()
-        return row[0] if row else None
+            for key in keys:
+                row = conn.execute(
+                    "SELECT rule_text FROM persona_rules WHERE target_name = %s",
+                    (key,),
+                ).fetchone()
+                if row:
+                    return row[0]
+        return None
 
-    def set_persona_rule(self, target_name: str, rule_text: str) -> None:
-        key = target_name.strip().lower()
+    def set_persona_rule(
+        self,
+        target_name: str,
+        rule_text: str,
+        user_id: str | None = None,
+        display_label: str = "",
+    ) -> None:
+        key = self._persona_key(target_name, user_id=user_id)
+        label = (display_label or target_name or "").strip()
         with self.pool.connection() as conn:
             conn.execute(
                 """
-                INSERT INTO persona_rules (target_name, rule_text, updated_at)
-                VALUES (%s, %s, now())
+                INSERT INTO persona_rules (target_name, rule_text, display_label, updated_at)
+                VALUES (%s, %s, %s, now())
                 ON CONFLICT (target_name) DO UPDATE SET
                     rule_text = EXCLUDED.rule_text,
+                    display_label = COALESCE(NULLIF(EXCLUDED.display_label, ''), persona_rules.display_label),
                     updated_at = now()
                 """,
-                (key, rule_text.strip()),
+                (key, rule_text.strip(), label),
             )
 
-    def delete_persona_rule(self, target_name: str) -> bool:
-        key = target_name.strip().lower()
+    def delete_persona_rule(self, target_name: str, user_id: str | None = None) -> bool:
+        key = self._persona_key(target_name, user_id=user_id)
         with self.pool.connection() as conn:
             cur = conn.execute("DELETE FROM persona_rules WHERE target_name = %s", (key,))
             return cur.rowcount > 0
@@ -277,9 +296,12 @@ class MemoryRepository(BaseRepository):
     def list_persona_rules(self) -> list[dict]:
         with self.pool.connection() as conn:
             rows = conn.execute(
-                "SELECT target_name, rule_text FROM persona_rules ORDER BY target_name ASC"
+                "SELECT target_name, rule_text, display_label FROM persona_rules ORDER BY target_name ASC"
             ).fetchall()
-        return [{"target_name": r[0], "rule_text": r[1]} for r in rows]
+        return [
+            {"target_name": r[0], "rule_text": r[1], "display_label": r[2] or ""}
+            for r in rows
+        ]
 
 
 class ModerationRepository(BaseRepository):

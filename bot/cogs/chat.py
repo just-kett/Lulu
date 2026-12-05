@@ -50,6 +50,17 @@ class Chat(BaseCog):
         target_members = []
         if message.guild and message.mentions:
             target_members = [m for m in message.mentions if m != self.bot.user and m != message.author][:3]
+        replied_author = getattr(replied_message, "author", None)
+        if (
+            message.guild
+            and replied_author
+            and replied_author != self.bot.user
+            and replied_author != message.author
+            and not getattr(replied_author, "bot", False)
+            and replied_author not in target_members
+            and len(target_members) < 3
+        ):
+            target_members.append(replied_author)
 
         user_mem = await asyncio.to_thread(db.get_user_memory, author_id)
         role_type = "commander" if is_cmd else "member"
@@ -110,7 +121,7 @@ class Chat(BaseCog):
         if emoji_instruction:
             hybrid_instruction_parts.append(emoji_instruction)
 
-        custom_rule = await asyncio.to_thread(db.get_persona_rule, author_name)
+        custom_rule = await asyncio.to_thread(db.get_persona_rule, author_name, author_id)
         extra_persona_line = f"\n- Lưu ý riêng về {author_name}: {custom_rule}" if custom_rule else ""
 
         profile_instruction = (
@@ -147,19 +158,33 @@ class Chat(BaseCog):
         print(f"[LuLu Debug] Session: {session_id} | Người nói: {author_name} ({'Chỉ huy' if is_cmd else 'Thành viên'}) | Emote: {len(emoji_mention_map)}")
 
         images = await self.memory.extract_images(message, replied_message=replied_message)
-        msg_stickers = self.memory.extract_sticker_labels(message)
-        rep_stickers = (
-            self.memory.extract_sticker_labels(replied_message)
-            if replied_message and not msg_stickers
-            else []
+        msg_sticker_tag = self.memory.format_sticker_tag(message, has_visual=bool(images), is_reply=False)
+        rep_sticker_tag = (
+            self.memory.format_sticker_tag(replied_message, has_visual=bool(images), is_reply=True)
+            if replied_message and not msg_sticker_tag
+            else ""
         )
         clean_user_prompt = re.sub(r'<a?:([a-zA-Z0-9_]+):[^>]*>', r':\1:', formatted_prompt)
-        if msg_stickers:
-            clean_user_prompt = f"{clean_user_prompt} [Đã gửi sticker: {', '.join(msg_stickers)}]".strip()
-        elif rep_stickers:
-            clean_user_prompt = f"{clean_user_prompt} [Sticker được nhắc tới: {', '.join(rep_stickers)}]".strip()
-        elif images and not prompt.strip():
+        if replied_message:
+            replied_author_obj = getattr(replied_message, "author", None)
+            replied_author_name = getattr(replied_author_obj, "display_name", "người dùng")
+            raw_reply_text = (getattr(replied_message, "clean_content", None) or getattr(replied_message, "content", "") or "").strip()
+            clean_reply_text = re.sub(r'<a?:([a-zA-Z0-9_]+):[^>]*>', r':\1:', raw_reply_text)
+            if len(clean_reply_text) > 500:
+                clean_reply_text = clean_reply_text[:497] + "..."
+            if clean_reply_text:
+                clean_user_prompt = f'{clean_user_prompt} [Đang trả lời tin nhắn của {replied_author_name}: "{clean_reply_text}"]'.strip()
+            elif images and not msg_sticker_tag and not rep_sticker_tag:
+                clean_user_prompt = f"{clean_user_prompt} [Đang trả lời tin nhắn kèm ảnh/GIF của {replied_author_name}]".strip()
+
+        if msg_sticker_tag:
+            clean_user_prompt = f"{clean_user_prompt} {msg_sticker_tag}".strip()
+        elif rep_sticker_tag:
+            clean_user_prompt = f"{clean_user_prompt} {rep_sticker_tag}".strip()
+        elif images and not prompt.strip() and not replied_message:
             clean_user_prompt = f"{clean_user_prompt} [Đã gửi kèm ảnh]".strip()
+        elif not prompt.strip() and not replied_message:
+            clean_user_prompt = f"{clean_user_prompt} [Đang gọi tên/nhắc tới bạn]".strip()
 
         history = await asyncio.to_thread(db.load_history, session_id)
         clean_history = self.memory.sanitize_history_for_llm(history)
@@ -257,6 +282,47 @@ class Chat(BaseCog):
             except (discord.DiscordException, TypeError, ValueError) as e:
                 print(f"[LuLu Warning] Lỗi khi thả reaction: {e}")
 
+    def _strip_bot_mention(self, message: discord.Message) -> str:
+        text = getattr(message, "clean_content", None) or getattr(message, "content", "") or ""
+        bot_user = self.bot.user
+        if not bot_user:
+            return text.strip()
+        bot_id = getattr(bot_user, "id", None)
+        candidates: list[str] = []
+        if bot_id is not None:
+            candidates.extend([f"<@{bot_id}>", f"<@!{bot_id}>"])
+        guild = getattr(message, "guild", None)
+        me = getattr(guild, "me", None) if guild else None
+        for obj in (me, bot_user):
+            if obj is None:
+                continue
+            for attr in ("display_name", "name"):
+                val = getattr(obj, attr, None)
+                if isinstance(val, str) and val:
+                    candidates.append(f"@{val}")
+        for tok in sorted(set(candidates), key=len, reverse=True):
+            text = text.replace(tok, "")
+        return text.strip()
+
+    @staticmethod
+    def _resolve_persona_target(ctx: commands.Context, raw_target: str) -> tuple[str | None, str]:
+        cleaned = raw_target.strip()
+        mention_match = re.fullmatch(r'<@!?(\d+)>', cleaned)
+        uid = mention_match.group(1) if mention_match else (cleaned if cleaned.isdigit() and len(cleaned) >= 15 else None)
+        if not uid:
+            return None, cleaned
+        member = ctx.guild.get_member(int(uid)) if ctx.guild else None
+        label = member.display_name if member else cleaned
+        return uid, label
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, _before: discord.Message, after: discord.Message):
+        self.memory.update_channel_message(after)
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        self.memory.remove_channel_message(payload.channel_id, payload.message_id)
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         if message.author == self.bot.user or message.author.bot:
@@ -264,8 +330,11 @@ class Chat(BaseCog):
 
         mod_cog = self.bot.get_cog("Moderation")
         if mod_cog and message.guild and not mod_cog.is_exempt(message.author):
-            if await mod_cog.find_violation(message) is not None:
+            checker = getattr(mod_cog, "check_message_violation", None) or getattr(mod_cog, "find_violation", None)
+            if checker and await checker(message) is not None:
                 return
+
+        self.memory.record_channel_message(message)
 
         ctx = await self.bot.get_context(message)
         if ctx.valid:
@@ -287,7 +356,7 @@ class Chat(BaseCog):
         elif replied_message and replied_message.author == self.bot.user:
             await self._respond(message, message.content, replied_message=replied_message)
         elif self.bot.user in message.mentions:
-            prompt = message.clean_content.replace(f"@{self.bot.user.name}", '').strip()
+            prompt = self._strip_bot_mention(message)
             await self._respond(message, prompt, replied_message=replied_message)
 
     @commands.hybrid_group(name='memo', fallback='view')
@@ -345,7 +414,7 @@ class Chat(BaseCog):
 
     @commands.hybrid_group(name='persona', fallback='list')
     async def persona_group(self, ctx: commands.Context):
-        """Xem danh sách quy tắc ứng xử đặc biệt theo tên nhân vật (chỉ Chỉ huy)."""
+        """Xem danh sách quy tắc ứng xử đặc biệt theo thành viên hoặc tên (chỉ Chỉ huy)."""
         if not self.is_commander(ctx.author):
             await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền quản lý quy tắc ứng xử ạ.")
             return
@@ -353,29 +422,39 @@ class Chat(BaseCog):
         if not rules:
             await ctx.reply("Hiện chưa có quy tắc ứng xử riêng nào trong cơ sở dữ liệu.")
             return
-        lines = [f"• **{r['target_name']}**: {r['rule_text']}" for r in rules]
+        lines = []
+        for r in rules:
+            t_name = r["target_name"]
+            if t_name.startswith("id:"):
+                uid = t_name[3:]
+                label = r.get("display_label") or uid
+                lines.append(f"• **{label}** (ID `{uid}`): {r['rule_text']}")
+            else:
+                lines.append(f"• **{t_name}**: {r['rule_text']}")
         await ctx.reply("**Quy tắc ứng xử riêng:**\n" + "\n".join(lines))
 
     @persona_group.command(name='set')
     async def persona_set(self, ctx: commands.Context, target_name: str, *, rule_text: str):
-        """Thêm hoặc sửa quy tắc ứng xử riêng cho một tên hiển thị."""
+        """Thêm hoặc sửa quy tắc ứng xử riêng theo @mention, ID hoặc tên hiển thị."""
         if not self.is_commander(ctx.author):
             await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền chỉnh sửa quy tắc ứng xử ạ.")
             return
-        await asyncio.to_thread(db.set_persona_rule, target_name, rule_text)
-        await ctx.reply(f"Dạ Chỉ huy, em đã lưu quy tắc ứng xử riêng cho **{target_name}** rồi ạ.")
+        uid, label = self._resolve_persona_target(ctx, target_name)
+        await asyncio.to_thread(db.set_persona_rule, label, rule_text, uid, label)
+        await ctx.reply(f"Dạ Chỉ huy, em đã lưu quy tắc ứng xử riêng cho **{label}** rồi ạ.")
 
     @persona_group.command(name='del')
     async def persona_del(self, ctx: commands.Context, target_name: str):
-        """Xóa quy tắc ứng xử riêng theo tên hiển thị."""
+        """Xóa quy tắc ứng xử riêng theo @mention, ID hoặc tên hiển thị."""
         if not self.is_commander(ctx.author):
             await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền xóa quy tắc ứng xử ạ.")
             return
-        removed = await asyncio.to_thread(db.delete_persona_rule, target_name)
+        uid, label = self._resolve_persona_target(ctx, target_name)
+        removed = await asyncio.to_thread(db.delete_persona_rule, label, uid)
         if removed:
-            await ctx.reply(f"Dạ Chỉ huy, em đã xóa quy tắc riêng của **{target_name}**.")
+            await ctx.reply(f"Dạ Chỉ huy, em đã xóa quy tắc riêng của **{label}**.")
         else:
-            await ctx.reply(f"Không tìm thấy quy tắc nào cho **{target_name}**.")
+            await ctx.reply(f"Không tìm thấy quy tắc nào cho **{label}**.")
 
     @commands.hybrid_command(name='clear', aliases=['cleardata', 'reset'])
     async def clear_data(self, ctx: commands.Context, *, extra: str = ""):

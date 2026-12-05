@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict, deque
 import ipaddress
 import re
 import urllib.parse
@@ -72,9 +73,11 @@ def split_discord_message(text: str, limit: int = 1950) -> list[str]:
 class MemoryService:
     """Quản lý trí nhớ 3 tầng, ngữ cảnh kênh chat, emote và trích xuất ảnh đính kèm."""
 
-    def __init__(self, bot: discord.Client, emoji_guild_id: int | None = None):
+    def __init__(self, bot: discord.Client, emoji_guild_id: int | None = None, max_cached_channels: int = 200):
         self.bot = bot
         self.emoji_guild_id = emoji_guild_id
+        self._max_cached_channels = max_cached_channels
+        self._channel_cache: OrderedDict[int, deque[dict]] = OrderedDict()
 
     @staticmethod
     def get_session_id(message: discord.Message) -> str:
@@ -115,30 +118,108 @@ class MemoryService:
         )
         return instruction, emoji_lookup, emoji_mention_map
 
+    def _format_channel_entry(self, msg: discord.Message) -> dict | None:
+        author = getattr(msg, "author", None)
+        if not author or getattr(author, "bot", False) or author == self.bot.user:
+            return None
+        content = (getattr(msg, "clean_content", None) or getattr(msg, "content", "") or "").strip()
+        stickers = self.extract_sticker_labels(msg)
+        if stickers:
+            sticker_tag = f"[Sticker: {', '.join(stickers)}]"
+            content = f"{content} {sticker_tag}".strip()
+        if not content or content.startswith(("!", "/", ".")):
+            return None
+        return {
+            "id": getattr(msg, "id", None),
+            "author": getattr(author, "display_name", "Thành viên"),
+            "content": content,
+        }
+
+    def _get_or_create_channel_deque(self, channel_id: int, limit: int = 50) -> deque[dict]:
+        dq = self._channel_cache.get(channel_id)
+        if dq is None:
+            dq = deque(maxlen=limit)
+            self._channel_cache[channel_id] = dq
+        else:
+            self._channel_cache.move_to_end(channel_id)
+        while len(self._channel_cache) > self._max_cached_channels:
+            self._channel_cache.popitem(last=False)
+        return dq
+
+    def record_channel_message(self, message: discord.Message) -> None:
+        if not message.guild:
+            return
+        channel_id = getattr(message.channel, "id", None)
+        if not isinstance(channel_id, int) or channel_id not in self._channel_cache:
+            return
+        entry = self._format_channel_entry(message)
+        if not entry:
+            return
+        dq = self._get_or_create_channel_deque(channel_id)
+        if entry["id"] is not None and any(item.get("id") == entry["id"] for item in dq):
+            return
+        dq.append(entry)
+
+    def update_channel_message(self, message: discord.Message) -> None:
+        if not message.guild:
+            return
+        channel_id = getattr(message.channel, "id", None)
+        msg_id = getattr(message, "id", None)
+        if not isinstance(channel_id, int) or channel_id not in self._channel_cache or msg_id is None:
+            return
+        dq = self._channel_cache[channel_id]
+        entry = self._format_channel_entry(message)
+        for idx, item in enumerate(dq):
+            if item.get("id") == msg_id:
+                if entry:
+                    dq[idx] = entry
+                else:
+                    del dq[idx]
+                break
+
+    def remove_channel_message(self, channel_id: int, message_id: int) -> None:
+        dq = self._channel_cache.get(channel_id)
+        if not dq:
+            return
+        for idx, item in enumerate(dq):
+            if item.get("id") == message_id:
+                del dq[idx]
+                break
+
     async def get_channel_recent_context(self, message: discord.Message, limit: int = 50) -> str:
         if not message.guild or not hasattr(message.channel, "history"):
             return ""
 
-        recent_chats = []
-        try:
-            async for prev_msg in message.channel.history(limit=limit, before=message):
-                if getattr(prev_msg.author, "bot", False) or prev_msg.author == self.bot.user:
-                    continue
-                content = prev_msg.clean_content.strip()
-                stickers = self.extract_sticker_labels(prev_msg)
-                if stickers:
-                    sticker_tag = f"[Sticker: {', '.join(stickers)}]"
-                    content = f"{content} {sticker_tag}".strip()
-                if content and not content.startswith(("!", "/", ".")):
-                    recent_chats.append(f"[{prev_msg.author.display_name}]: {content}")
-        except Exception:
+        channel_id = getattr(message.channel, "id", None)
+        msg_id = getattr(message, "id", None)
+
+        if isinstance(channel_id, int) and channel_id in self._channel_cache:
+            dq = self._get_or_create_channel_deque(channel_id, limit=limit)
+        else:
+            seeded: list[dict] = []
+            try:
+                async for prev_msg in message.channel.history(limit=limit, before=message):
+                    entry = self._format_channel_entry(prev_msg)
+                    if entry:
+                        seeded.append(entry)
+            except Exception:
+                return ""
+            seeded.reverse()
+            if isinstance(channel_id, int):
+                dq = self._get_or_create_channel_deque(channel_id, limit=limit)
+                dq.extend(seeded)
+            else:
+                dq = deque(seeded, maxlen=limit)
+
+        recent_lines = [
+            f"[{item['author']}]: {item['content']}"
+            for item in dq
+            if item.get("id") != msg_id
+        ][-limit:]
+        if not recent_lines:
             return ""
 
-        if not recent_chats:
-            return ""
-
-        recent_chats.reverse()
-        return "BỐI CẢNH VỪA DIỄN RA TRONG PHÒNG CHAT TRƯỚC ĐÓ:\n" + "\n".join(recent_chats)
+        return "BỐI CẢNH VỪA DIỄN RA TRONG PHÒNG CHAT TRƯỚC ĐÓ:\n" + "\n".join(recent_lines)
 
     @staticmethod
     def extract_memory_intent(prompt: str) -> str | None:
@@ -223,6 +304,23 @@ class MemoryService:
         if message is None:
             return []
         return [s.name for s in (getattr(message, "stickers", None) or []) if getattr(s, "name", None)]
+
+    @staticmethod
+    def format_sticker_tag(
+        message: discord.Message | None,
+        has_visual: bool,
+        is_reply: bool = False,
+    ) -> str:
+        stickers = [s for s in (getattr(message, "stickers", None) or []) if getattr(s, "name", None)]
+        if not stickers:
+            return ""
+        names = ", ".join(s.name for s in stickers)
+        only_lottie = all(getattr(s, "format", None) == discord.StickerFormatType.lottie for s in stickers)
+        if not has_visual or only_lottie:
+            prefix = "Sticker được nhắc tới" if is_reply else "Đã gửi sticker động"
+            return f"[{prefix}: {names} (không đọc được ảnh)]"
+        prefix = "Sticker được nhắc tới" if is_reply else "Đã gửi sticker"
+        return f"[{prefix}: {names}]"
 
     async def _fetch_image_from_url(self, url: str) -> tuple[bytes, str] | None:
         if not _is_safe_public_url(url):

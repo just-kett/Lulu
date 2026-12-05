@@ -1,5 +1,5 @@
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import timedelta
 import re
 import time
@@ -25,6 +25,8 @@ class ModerationEngine:
         self.bot = bot
         self.filter_cache: dict[int, dict] = {}
         self.spam_tracker: dict[tuple[int, int], deque[float]] = {}
+        self.verdict_cache: OrderedDict[int, tuple[float, str | None]] = OrderedDict()
+        self._last_spam_cleanup: float = 0.0
 
     def invalidate_cache(self, guild_id: int) -> None:
         self.filter_cache.pop(guild_id, None)
@@ -188,6 +190,9 @@ class ModerationEngine:
 
         key = (message.guild.id, message.author.id)
         now = time.monotonic()
+        if now - self._last_spam_cleanup >= 60.0 or len(self.spam_tracker) > 256:
+            self._prune_spam_tracker(now, max(float(window), 60.0))
+
         dq = self.spam_tracker.setdefault(key, deque())
         cutoff = now - window
         while dq and dq[0] < cutoff:
@@ -197,6 +202,41 @@ class ModerationEngine:
             dq.clear()
             return f"Spam tin nhắn liên tục ({limit} tin trong {window} giây)"
         return None
+
+    def _prune_spam_tracker(self, now: float, max_idle: float) -> None:
+        self._last_spam_cleanup = now
+        stale_keys = [
+            k for k, dq in self.spam_tracker.items()
+            if not dq or (now - dq[-1]) > max_idle
+        ]
+        for k in stale_keys:
+            self.spam_tracker.pop(k, None)
+
+    async def evaluate_message(self, message: discord.Message) -> str | None:
+        if not message.guild:
+            return None
+
+        msg_id = getattr(message, "id", None)
+        now = time.monotonic()
+        if isinstance(msg_id, int):
+            cached = self.verdict_cache.get(msg_id)
+            if cached is not None:
+                ts, cached_reason = cached
+                if now - ts <= 30.0:
+                    self.verdict_cache.move_to_end(msg_id)
+                    return cached_reason
+                self.verdict_cache.pop(msg_id, None)
+
+        reason = await self.find_violation(message)
+        if reason is None:
+            reason = await self.check_spam_burst(message)
+
+        if isinstance(msg_id, int):
+            self.verdict_cache[msg_id] = (now, reason)
+            while len(self.verdict_cache) > 512:
+                self.verdict_cache.popitem(last=False)
+
+        return reason
 
     async def mute_member(
         self,

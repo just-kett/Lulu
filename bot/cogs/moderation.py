@@ -33,6 +33,9 @@ class Moderation(BaseCog):
     async def cog_load(self):
         await asyncio.to_thread(db.init_db)
 
+    async def check_message_violation(self, message: discord.Message) -> str | None:
+        return await self.engine.evaluate_message(message)
+
     async def find_violation(self, message: discord.Message) -> str | None:
         return await self.engine.find_violation(message)
 
@@ -47,14 +50,9 @@ class Moderation(BaseCog):
         if not message.guild or self.is_exempt(message.author):
             return
 
-        reason = await self.engine.find_violation(message)
+        reason = await self.engine.evaluate_message(message)
         if reason:
             await self.engine.handle_violation(message, reason)
-            return
-
-        spam_reason = await self.engine.check_spam_burst(message)
-        if spam_reason:
-            await self.engine.handle_violation(message, spam_reason)
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
@@ -634,9 +632,9 @@ class Moderation(BaseCog):
             name="Rule cho thành viên",
             value=(
                 "`!memo [view] [@user]` — Xem hồ sơ ghi nhớ\n"
-                "`!memo add @user <nội dung>` | `del @user <số>` | `set @user <nội dung>` — Sửa ghi nhớ (Chỉ huy)\n"
-                "`!persona [list]` | `set \"<tên>\" <quy tắc>` | `del \"<tên>\"` — Quy tắc ứng xử theo tên (Chỉ huy)\n"
-                "`!clear [@user | ID | all]` — Xóa lịch sử & ghi nhớ (alias: `cleardata`, `reset`; thành viên cần Chỉ huy duyệt)"
+                "`!memo add @user <nội dung>` | `del @user <số>` | `set @user <nội dung>` — Sửa ghi nhớ\n"
+                "`!persona [list]` | `set <@user|tên> <quy tắc>` | `del <@user|tên>` — Quy tắc ứng xử theo ID hoặc tên\n"
+                "`!clear [@user | ID | all]` — Xóa lịch sử & ghi nhớ"
             ),
             inline=False,
         )

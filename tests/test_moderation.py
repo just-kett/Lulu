@@ -164,9 +164,31 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
             commander_id=1,
             emoji_guild_id=None,
         )
-        bot = CustomBot("!", config=cfg, web_client=MagicMock(), initial_extentions=[], intents=discord.Intents.default())
+        bot = CustomBot("!", help_command=None, config=cfg, web_client=MagicMock(), initial_extentions=[], intents=discord.Intents.default())
         self.assertEqual(bot.command_prefix, "!")
+        self.assertIsNone(bot.help_command)
         await bot.close()
+
+    async def test_evaluate_message_caches_verdict_and_cleans_spam_tracker(self):
+        with patch("moderation.engine.time.monotonic", side_effect=[10.0, 10.0, 10.1, 10.5, 10.5, 11.0, 11.0, 11.1]):
+            m1 = self._make_msg("hello 1")
+            m1.id = 1001
+            self.assertIsNone(await self.cog.check_message_violation(m1))
+            self.assertIsNone(await self.cog.check_message_violation(m1))
+
+            m2 = self._make_msg("hello 2")
+            m2.id = 1002
+            self.assertIsNone(await self.cog.check_message_violation(m2))
+
+            m3 = self._make_msg("hello 3")
+            m3.id = 1003
+            res = await self.cog.check_message_violation(m3)
+            self.assertIn("Spam", res)
+            self.assertIn("Spam", await self.cog.check_message_violation(m3))
+
+        self.cog.engine.spam_tracker[(999, 888)] = self.cog.engine.spam_tracker.get((999, 888), __import__("collections").deque([1.0]))
+        self.cog.engine._prune_spam_tracker(now=500.0, max_idle=60.0)
+        self.assertNotIn((999, 888), self.cog.engine.spam_tracker)
 
 
 if __name__ == "__main__":

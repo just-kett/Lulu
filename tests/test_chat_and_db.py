@@ -133,6 +133,159 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
             await cog.clear_data.callback(cog, ctx)
             self.assertIn("phút", ctx.reply.call_args.args[0])
 
+    async def test_reply_with_mention_only_includes_replied_context(self):
+        bot = MagicMock()
+        bot.user = SimpleNamespace(id=999, name="LuLu", display_name="LuLu")
+        bot.guilds = []
+        bot.emojis = []
+        bot.get_cog.return_value = None
+        bot.get_context = AsyncMock(return_value=SimpleNamespace(valid=False))
+        cog = Chat(bot)
+        cog.commander_id = 100
+
+        other = SimpleNamespace(id=222, bot=False, name="huy", display_name="Huy")
+        cmd = SimpleNamespace(id=100, bot=False, name="kett", display_name="Kett")
+        replied_msg = MagicMock(
+            author=other,
+            content="bỏ đói chúng con rồi",
+            clean_content="bỏ đói chúng con rồi",
+            attachments=[],
+            stickers=[],
+            embeds=[],
+        )
+
+        channel = MagicMock()
+        channel.id = 200
+        channel.fetch_message = AsyncMock(return_value=replied_msg)
+        channel.typing.return_value.__aenter__ = AsyncMock()
+        channel.typing.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        msg = MagicMock(
+            author=cmd,
+            guild=MagicMock(id=1, emojis=[]),
+            channel=channel,
+            content="<@999>",
+            clean_content="@LuLu",
+            mentions=[bot.user],
+            attachments=[],
+            stickers=[],
+            embeds=[],
+            reference=SimpleNamespace(message_id=333),
+            reply=AsyncMock(),
+        )
+
+        with patch("cogs.chat.db.get_user_memory", return_value={"notes": "ghi chú thử"}), \
+             patch("cogs.chat.db.get_persona_rule", return_value=None), \
+             patch("cogs.chat.db.load_history", return_value=[]), \
+             patch("cogs.chat.db.save_message_pair"), \
+             patch.object(cog.memory, "get_channel_recent_context", new_callable=AsyncMock, return_value=""), \
+             patch("cogs.chat.ask_llm", return_value="Dạ Chỉ huy, để em nhắc bạn ấy ạ.") as mock_ask:
+            await cog.on_message(msg)
+            mock_ask.assert_called_once()
+            sent_prompt = mock_ask.call_args.kwargs["prompt"]
+            sent_extra = mock_ask.call_args.kwargs["extra_instruction"]
+            self.assertIn("Huy", sent_prompt)
+            self.assertIn("bỏ đói chúng con rồi", sent_prompt)
+            self.assertIn("Huy", sent_extra)
+
+    async def test_channel_cache_empty_mention_lottie_and_persona_by_id(self):
+        bot = MagicMock()
+        bot.user = SimpleNamespace(id=999, name="LuLu", display_name="LuLu")
+        bot.guilds = []
+        bot.emojis = []
+        bot.get_cog.return_value = None
+        bot.get_context = AsyncMock(return_value=SimpleNamespace(valid=False))
+        cog = Chat(bot)
+        cog.commander_id = 100
+
+        alice = SimpleNamespace(id=555, bot=False, name="alice", display_name="Alice")
+        seed_msg = SimpleNamespace(
+            id=10,
+            author=alice,
+            clean_content="chào mọi người",
+            content="chào mọi người",
+            stickers=[],
+        )
+
+        async def fake_history(**kwargs):
+            yield seed_msg
+
+        channel = MagicMock()
+        channel.id = 300
+        channel.history = MagicMock(side_effect=fake_history)
+        channel.typing.return_value.__aenter__ = AsyncMock()
+        channel.typing.return_value.__aexit__ = AsyncMock(return_value=False)
+        guild = MagicMock(id=1, emojis=[])
+        guild.me = SimpleNamespace(display_name="Lucia")
+        guild.get_member = MagicMock(return_value=alice)
+
+        cur_msg = MagicMock(
+            id=11,
+            author=alice,
+            guild=guild,
+            channel=channel,
+            content="tin mới",
+            clean_content="tin mới",
+            mentions=[],
+            attachments=[],
+            stickers=[],
+            embeds=[],
+            reference=None,
+        )
+        ctx_text = await cog.memory.get_channel_recent_context(cur_msg, limit=50)
+        self.assertIn("[Alice]: chào mọi người", ctx_text)
+
+        live_msg = SimpleNamespace(
+            id=12,
+            guild=guild,
+            channel=channel,
+            author=alice,
+            clean_content="tin live",
+            content="tin live",
+            stickers=[],
+        )
+        cog.memory.record_channel_message(live_msg)
+        ctx_text2 = await cog.memory.get_channel_recent_context(cur_msg, limit=50)
+        self.assertIn("[Alice]: tin live", ctx_text2)
+        self.assertEqual(channel.history.call_count, 1)
+
+        lottie_stk = SimpleNamespace(format=discord.StickerFormatType.lottie, name="Wumpus")
+        msg_lottie = SimpleNamespace(stickers=[lottie_stk])
+        self.assertEqual(
+            cog.memory.format_sticker_tag(msg_lottie, has_visual=False),
+            "[Đã gửi sticker động: Wumpus (không đọc được ảnh)]",
+        )
+
+        mention_msg = MagicMock(
+            id=13,
+            author=alice,
+            guild=guild,
+            channel=channel,
+            content="<@999>",
+            clean_content="@Lucia",
+            mentions=[bot.user],
+            attachments=[],
+            stickers=[],
+            embeds=[],
+            reference=None,
+            reply=AsyncMock(),
+        )
+        with patch("cogs.chat.db.get_user_memory", return_value={"notes": ""}), \
+             patch("cogs.chat.db.get_persona_rule", return_value="Luôn gọi là đồng chí") as mock_get_rule, \
+             patch("cogs.chat.db.load_history", return_value=[]), \
+             patch("cogs.chat.db.save_message_pair"), \
+             patch("cogs.chat.ask_llm", return_value="Dạ?") as mock_ask:
+            await cog.on_message(mention_msg)
+            mock_get_rule.assert_called_once_with("Alice", "555")
+            self.assertIn("[Đang gọi tên/nhắc tới bạn]", mock_ask.call_args.kwargs["prompt"])
+            self.assertIn("Luôn gọi là đồng chí", mock_ask.call_args.kwargs["extra_instruction"])
+
+        cmd_ctx = MagicMock(guild=guild, author=SimpleNamespace(id=100, name="kett", display_name="Kett"))
+        cmd_ctx.reply = AsyncMock()
+        with patch("cogs.chat.db.set_persona_rule") as mock_set_rule:
+            await cog.persona_set.callback(cog, cmd_ctx, "<@555>", rule_text="Luôn gọi là đồng chí")
+            mock_set_rule.assert_called_once_with("Alice", "Luôn gọi là đồng chí", "555", "Alice")
+
 
 if __name__ == "__main__":
     unittest.main()

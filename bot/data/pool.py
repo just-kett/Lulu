@@ -174,10 +174,12 @@ class SchemaInitializer:
                 CREATE TABLE IF NOT EXISTS persona_rules (
                     target_name TEXT PRIMARY KEY,
                     rule_text TEXT NOT NULL,
+                    display_label TEXT DEFAULT '',
                     updated_at TIMESTAMPTZ DEFAULT now()
                 )
                 """
             )
+            conn.execute("ALTER TABLE persona_rules ADD COLUMN IF NOT EXISTS display_label TEXT DEFAULT '';")
             conn.execute(
                 """
                 INSERT INTO persona_rules (target_name, rule_text)

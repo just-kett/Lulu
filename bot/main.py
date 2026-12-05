@@ -88,6 +88,7 @@ async def main() -> None:
         intents.members = True
         async with CustomBot(
             "!",
+            help_command=None,
             config=config,
             web_client=our_client,
             initial_extentions=["cogs.moderation", "cogs.chat"],

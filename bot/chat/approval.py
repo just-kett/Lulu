@@ -39,6 +39,9 @@ class ClearApprovalManager:
             info = self.pending_requests.pop(mid, None)
             if info:
                 self.pending_clears.pop((info["session_id"], info["requester"].id), None)
+        expired_cooldowns = [uid for uid, until in self.cooldowns.items() if now >= until]
+        for uid in expired_cooldowns:
+            self.cooldowns.pop(uid, None)
 
     async def request_clear(
         self,
