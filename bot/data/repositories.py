@@ -244,26 +244,27 @@ class MemoryRepository(BaseRepository):
             return msg_cur.rowcount, mem_cur.rowcount
 
     @staticmethod
-    def _persona_key(target: str, user_id: str | None = None) -> str:
-        if user_id and str(user_id).strip():
-            return f"id:{str(user_id).strip()}"
-        return target.strip().lower()
+    def _persona_key(target: str = "", user_id: str | None = None) -> str | None:
+        raw_uid = str(user_id).strip() if user_id is not None else ""
+        if raw_uid:
+            return f"id:{raw_uid}"
+        cleaned = (target or "").strip().lower()
+        if cleaned.startswith("id:") and cleaned[3:].isdigit():
+            return cleaned
+        if cleaned.isdigit() and len(cleaned) >= 15:
+            return f"id:{cleaned}"
+        return None
 
-    def get_persona_rule(self, target_name: str, user_id: str | None = None) -> str | None:
-        id_key = f"id:{str(user_id).strip()}" if user_id and str(user_id).strip() else None
-        name_key = (target_name or "").strip().lower()
-        keys = [k for k in (id_key, name_key) if k]
-        if not keys:
+    def get_persona_rule(self, target_name: str = "", user_id: str | None = None) -> str | None:
+        key = self._persona_key(target_name, user_id=user_id)
+        if not key:
             return None
         with self.pool.connection() as conn:
-            for key in keys:
-                row = conn.execute(
-                    "SELECT rule_text FROM persona_rules WHERE target_name = %s",
-                    (key,),
-                ).fetchone()
-                if row:
-                    return row[0]
-        return None
+            row = conn.execute(
+                "SELECT rule_text FROM persona_rules WHERE target_name = %s",
+                (key,),
+            ).fetchone()
+        return row[0] if row else None
 
     def set_persona_rule(
         self,
@@ -273,7 +274,9 @@ class MemoryRepository(BaseRepository):
         display_label: str = "",
     ) -> None:
         key = self._persona_key(target_name, user_id=user_id)
-        label = (display_label or target_name or "").strip()
+        if not key:
+            raise ValueError("Persona rule phải được gắn theo User ID.")
+        label = (display_label or target_name or key[3:]).strip()
         with self.pool.connection() as conn:
             conn.execute(
                 """
@@ -287,8 +290,10 @@ class MemoryRepository(BaseRepository):
                 (key, rule_text.strip(), label),
             )
 
-    def delete_persona_rule(self, target_name: str, user_id: str | None = None) -> bool:
-        key = self._persona_key(target_name, user_id=user_id)
+    def delete_persona_rule(self, target_name: str = "", user_id: str | None = None) -> bool:
+        key = self._persona_key(target_name, user_id=user_id) or (target_name or "").strip().lower()
+        if not key:
+            return False
         with self.pool.connection() as conn:
             cur = conn.execute("DELETE FROM persona_rules WHERE target_name = %s", (key,))
             return cur.rowcount > 0

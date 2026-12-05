@@ -180,11 +180,3 @@ class SchemaInitializer:
                 """
             )
             conn.execute("ALTER TABLE persona_rules ADD COLUMN IF NOT EXISTS display_label TEXT DEFAULT '';")
-            conn.execute(
-                """
-                INSERT INTO persona_rules (target_name, rule_text)
-                VALUES (%s, %s)
-                ON CONFLICT (target_name) DO NOTHING
-                """,
-                ("cocoa", "Đây là đàn anh đáng kính của bạn và bạn rất quý anh ấy"),
-            )

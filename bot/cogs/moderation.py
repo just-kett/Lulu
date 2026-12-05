@@ -633,7 +633,7 @@ class Moderation(BaseCog):
             value=(
                 "`!memo [view] [@user]` — Xem hồ sơ ghi nhớ\n"
                 "`!memo add @user <nội dung>` | `del @user <số>` | `set @user <nội dung>` — Sửa ghi nhớ\n"
-                "`!persona [list]` | `set <@user|tên> <quy tắc>` | `del <@user|tên>` — Quy tắc ứng xử theo ID hoặc tên\n"
+                "`!persona [list]` | `set <@user|ID> <quy tắc>` | `del <@user|ID>` — Quy tắc ứng xử theo User ID\n"
                 "`!clear [@user | ID | all]` — Xóa lịch sử & ghi nhớ"
             ),
             inline=False,

@@ -86,8 +86,29 @@ class MemoryService:
         return f"dm_{message.author.id}"
 
     @staticmethod
+    def format_identity(
+        author: discord.User | discord.Member,
+        is_commander: bool | None = None,
+        include_id: bool = True,
+    ) -> str:
+        display_name = getattr(author, "display_name", None) or getattr(author, "name", None) or "Thành viên"
+        username = getattr(author, "name", None)
+        uid = getattr(author, "id", None)
+        meta_parts = []
+        if isinstance(username, str) and username:
+            meta_parts.append(f"@{username}")
+        if include_id and isinstance(uid, int) and not isinstance(uid, bool):
+            meta_parts.append(f"ID: {uid}")
+        base = f"{display_name} ({' | '.join(meta_parts)})" if meta_parts else display_name
+        if is_commander is True:
+            return f"Chỉ huy - {base}"
+        if is_commander is False:
+            return f"Thành viên - {base}"
+        return base
+
+    @staticmethod
     def format_user_prompt(author: discord.User | discord.Member, is_commander: bool, prompt: str) -> str:
-        speaker_label = f"Chỉ huy - {author.display_name}" if is_commander else f"{author.display_name}"
+        speaker_label = MemoryService.format_identity(author, is_commander=is_commander, include_id=False)
         return f"[{speaker_label}]: {prompt}"
 
     def get_emoji_source_guild(self, current_guild: discord.Guild | None) -> discord.Guild | None:
@@ -129,9 +150,12 @@ class MemoryService:
             content = f"{content} {sticker_tag}".strip()
         if not content or content.startswith(("!", "/", ".")):
             return None
+        cmd_id = getattr(getattr(self.bot, "config", None), "commander_id", None)
+        uid = getattr(author, "id", None)
+        is_cmd = (isinstance(cmd_id, int) and uid == cmd_id) if isinstance(uid, int) else None
         return {
             "id": getattr(msg, "id", None),
-            "author": getattr(author, "display_name", "Thành viên"),
+            "author": self.format_identity(author, is_commander=is_cmd, include_id=False),
             "content": content,
         }
 

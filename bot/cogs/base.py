@@ -14,12 +14,8 @@ class BaseCog(commands.Cog):
         self.emoji_guild_id = self.config.emoji_guild_id
 
     def is_commander(self, author: discord.User | discord.Member) -> bool:
-        """Xác định xem người dùng có phải là Chỉ huy Kett hay không."""
-        if self.commander_id:
-            return author.id == self.commander_id
-        name_lower = author.name.lower()
-        display_lower = author.display_name.lower()
-        return "kett" in name_lower or "kett" in display_lower
+        """Xác định xem người dùng có phải là Chỉ huy Kett hay không dựa trên COMMANDER_ID."""
+        return bool(self.commander_id) and author.id == self.commander_id
 
     def is_admin(self, member: discord.User | discord.Member) -> bool:
         """Kiểm tra quyền quản trị: Chỉ huy Kett, chủ server, Administrator hoặc Ban Members."""

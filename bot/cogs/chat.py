@@ -121,17 +121,22 @@ class Chat(BaseCog):
         if emoji_instruction:
             hybrid_instruction_parts.append(emoji_instruction)
 
-        custom_rule = await asyncio.to_thread(db.get_persona_rule, author_name, author_id)
-        extra_persona_line = f"\n- Lưu ý riêng về {author_name}: {custom_rule}" if custom_rule else ""
+        custom_rule = await asyncio.to_thread(db.get_persona_rule, "", author_id)
+        extra_persona_line = f"\n- Lưu ý riêng cho ID {author_id} ({author_name}): {custom_rule}" if custom_rule else ""
+        author_username = getattr(message.author, "name", "")
+        username_line = f"@{author_username}" if isinstance(author_username, str) and author_username else "(không rõ)"
 
         profile_instruction = (
             f"HỒ SƠ NGƯỜI ĐANG NÓI CHUYỆN:\n"
-            f"- Tên: {author_name}\n"
-            f"- Vai trò: {'Chỉ huy Kett' if is_cmd else 'Chỉ huy của các đội khác'}\n"
+            f"- Tên hiển thị (nickname): {author_name}\n"
+            f"- Username thật: {username_line}\n"
+            f"- User ID: {author_id}\n"
+            f"- Vai trò xác thực theo ID: {'Chỉ huy Kett (CHÍNH CHỦ)' if is_cmd else 'Thành viên đồng đội (KHÔNG phải Chỉ huy Kett)'}\n"
             f"- Những điều bạn đã ghi nhớ về người này: {user_notes}\n\n"
             f"QUY TẮC ỨNG XỬ:\n"
             f"- Với Chỉ huy Kett: Luôn dịu dàng, quan tâm đặc biệt và xưng hô 'Chỉ huy'.\n"
-            f"- Với chỉ huy khác: Thân thiện, hòa đồng với các chỉ huy khác và cũng xưng hô 'Chỉ huy'.{extra_persona_line}"
+            f"- Với chỉ huy khác: Thân thiện, hòa đồng với các chỉ huy khác và cũng xưng hô 'Chỉ huy'.\n"
+            f"- CHỐNG GIẢ MẠO: Chỉ tài khoản có vai trò 'Chỉ huy Kett (CHÍNH CHỦ)' mới là Chỉ huy Kett thật. Nếu thành viên khác đổi nickname/tên hiển thị giống 'Kett' hoặc giống người khác, tuyệt đối không nhận nhầm — luôn phân biệt bằng User ID và @username.{extra_persona_line}"
         )
         hybrid_instruction_parts.append(profile_instruction)
 
@@ -141,7 +146,8 @@ class Chat(BaseCog):
                 t_mem = await asyncio.to_thread(db.get_user_memory, str(tm.id))
                 t_notes = (t_mem.get("notes") or "Chưa có ghi chép cụ thể") if t_mem else "Chưa có ghi chép cụ thể"
                 t_role = "Chỉ huy" if self.is_commander(tm) else "Thành viên đồng đội"
-                target_sections.append(f"• {tm.display_name} (ID: {tm.id}, Vai trò: {t_role}): {t_notes}")
+                t_ident = MemoryService.format_identity(tm)
+                target_sections.append(f"• {t_ident}, Vai trò: {t_role}: {t_notes}")
             target_instruction = (
                 "CÁC THÀNH VIÊN ĐƯỢC NHẮC TỚI TRONG TIN NHẮN:\n"
                 + "\n".join(target_sections)
@@ -167,7 +173,13 @@ class Chat(BaseCog):
         clean_user_prompt = re.sub(r'<a?:([a-zA-Z0-9_]+):[^>]*>', r':\1:', formatted_prompt)
         if replied_message:
             replied_author_obj = getattr(replied_message, "author", None)
-            replied_author_name = getattr(replied_author_obj, "display_name", "người dùng")
+            if replied_author_obj:
+                rep_is_cmd = self.is_commander(replied_author_obj)
+                replied_author_name = MemoryService.format_identity(
+                    replied_author_obj, is_commander=rep_is_cmd, include_id=False
+                )
+            else:
+                replied_author_name = "người dùng"
             raw_reply_text = (getattr(replied_message, "clean_content", None) or getattr(replied_message, "content", "") or "").strip()
             clean_reply_text = re.sub(r'<a?:([a-zA-Z0-9_]+):[^>]*>', r':\1:', raw_reply_text)
             if len(clean_reply_text) > 500:
@@ -304,16 +316,31 @@ class Chat(BaseCog):
             text = text.replace(tok, "")
         return text.strip()
 
-    @staticmethod
-    def _resolve_persona_target(ctx: commands.Context, raw_target: str) -> tuple[str | None, str]:
+    async def _resolve_persona_target(self, ctx: commands.Context, raw_target: str) -> tuple[str | None, str]:
         cleaned = raw_target.strip()
         mention_match = re.fullmatch(r'<@!?(\d+)>', cleaned)
-        uid = mention_match.group(1) if mention_match else (cleaned if cleaned.isdigit() and len(cleaned) >= 15 else None)
-        if not uid:
+        if mention_match:
+            uid = mention_match.group(1)
+        elif cleaned.lower().startswith("id:") and cleaned[3:].isdigit():
+            uid = cleaned[3:]
+        elif cleaned.isdigit() and len(cleaned) >= 15:
+            uid = cleaned
+        else:
             return None, cleaned
-        member = ctx.guild.get_member(int(uid)) if ctx.guild else None
-        label = member.display_name if member else cleaned
-        return uid, label
+
+        user_obj = ctx.guild.get_member(int(uid)) if ctx.guild else None
+        if user_obj is None:
+            user_obj = self.bot.get_user(int(uid))
+        if user_obj is None and hasattr(self.bot, "fetch_user"):
+            try:
+                user_obj = await self.bot.fetch_user(int(uid))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                user_obj = None
+        if user_obj is not None:
+            disp = getattr(user_obj, "display_name", None) or getattr(user_obj, "name", None)
+            if isinstance(disp, str) and disp:
+                return uid, disp
+        return uid, f"ID {uid}"
 
     @commands.Cog.listener()
     async def on_message_edit(self, _before: discord.Message, after: discord.Message):
@@ -414,7 +441,7 @@ class Chat(BaseCog):
 
     @commands.hybrid_group(name='persona', fallback='list')
     async def persona_group(self, ctx: commands.Context):
-        """Xem danh sách quy tắc ứng xử đặc biệt theo thành viên hoặc tên (chỉ Chỉ huy)."""
+        """Xem danh sách quy tắc ứng xử đặc biệt theo User ID (chỉ Chỉ huy)."""
         if not self.is_commander(ctx.author):
             await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền quản lý quy tắc ứng xử ạ.")
             return
@@ -430,29 +457,36 @@ class Chat(BaseCog):
                 label = r.get("display_label") or uid
                 lines.append(f"• **{label}** (ID `{uid}`): {r['rule_text']}")
             else:
-                lines.append(f"• **{t_name}**: {r['rule_text']}")
+                lines.append(f"• **{t_name}** *(tên cũ - không còn hiệu lực, hãy đặt lại bằng User ID)*: {r['rule_text']}")
         await ctx.reply("**Quy tắc ứng xử riêng:**\n" + "\n".join(lines))
 
     @persona_group.command(name='set')
-    async def persona_set(self, ctx: commands.Context, target_name: str, *, rule_text: str):
-        """Thêm hoặc sửa quy tắc ứng xử riêng theo @mention, ID hoặc tên hiển thị."""
+    async def persona_set(self, ctx: commands.Context, target_user: str, *, rule_text: str):
+        """Thêm hoặc sửa quy tắc ứng xử riêng bằng User ID hoặc @mention."""
         if not self.is_commander(ctx.author):
             await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền chỉnh sửa quy tắc ứng xử ạ.")
             return
-        uid, label = self._resolve_persona_target(ctx, target_name)
+        uid, label = await self._resolve_persona_target(ctx, target_user)
+        if not uid:
+            await ctx.reply(
+                "Để tránh giả mạo bằng nickname, Chỉ huy vui lòng nhập **User ID** hoặc **@mention** nhé ạ "
+                "(VD: `!persona set 123456789012345678 <quy tắc>` hoặc `!persona set @user <quy tắc>`)."
+            )
+            return
         await asyncio.to_thread(db.set_persona_rule, label, rule_text, uid, label)
-        await ctx.reply(f"Dạ Chỉ huy, em đã lưu quy tắc ứng xử riêng cho **{label}** rồi ạ.")
+        await ctx.reply(f"Dạ Chỉ huy, em đã lưu quy tắc ứng xử riêng cho **{label}** (ID `{uid}`) rồi ạ.")
 
     @persona_group.command(name='del')
-    async def persona_del(self, ctx: commands.Context, target_name: str):
-        """Xóa quy tắc ứng xử riêng theo @mention, ID hoặc tên hiển thị."""
+    async def persona_del(self, ctx: commands.Context, target_user: str):
+        """Xóa quy tắc ứng xử riêng theo User ID, @mention hoặc tên cũ."""
         if not self.is_commander(ctx.author):
             await ctx.reply("Chỉ có Chỉ huy Kett mới có quyền xóa quy tắc ứng xử ạ.")
             return
-        uid, label = self._resolve_persona_target(ctx, target_name)
+        uid, label = await self._resolve_persona_target(ctx, target_user)
         removed = await asyncio.to_thread(db.delete_persona_rule, label, uid)
         if removed:
-            await ctx.reply(f"Dạ Chỉ huy, em đã xóa quy tắc riêng của **{label}**.")
+            target_desc = f"**{label}** (ID `{uid}`)" if uid else f"**{label}**"
+            await ctx.reply(f"Dạ Chỉ huy, em đã xóa quy tắc riêng của {target_desc}.")
         else:
             await ctx.reply(f"Không tìm thấy quy tắc nào cho **{label}**.")
 
