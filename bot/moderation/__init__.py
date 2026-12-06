@@ -1,3 +1,4 @@
+from moderation.embeds import build_banlist_embeds, build_mod_help_embed, build_warns_embed
 from moderation.engine import ModerationEngine
 from moderation.parsers import (
     EmoteParser,
@@ -14,4 +15,7 @@ __all__ = [
     "ModerationEngine",
     "StickerParser",
     "WordFilter",
+    "build_banlist_embeds",
+    "build_mod_help_embed",
+    "build_warns_embed",
 ]

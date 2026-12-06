@@ -217,6 +217,35 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
             await self.cog.set_mod_log.callback(self.cog, ctx, "<#888>")
             mock_set_log.assert_called_once_with("100", "888")
 
+    async def test_mixins_register_all_hybrid_and_tree_commands(self):
+        from main import CustomBot
+        from config import BotConfig
+        from cogs.chat import Chat
+
+        cfg = BotConfig(
+            discord_token="t",
+            database_url="postgresql://x",
+            llm_api_key="k",
+            system_prompt="",
+            commander_id=1,
+            emoji_guild_id=None,
+        )
+        bot = CustomBot("!", help_command=None, config=cfg, web_client=MagicMock(), initial_extentions=[], intents=discord.Intents.default())
+        with patch("data.db.init_db"):
+            await bot.add_cog(Moderation(bot))
+            await bot.add_cog(Chat(bot))
+        prefix_names = {c.name for c in bot.commands}
+        tree_names = {c.name for c in bot.tree.get_commands()}
+        expected = {
+            "banword", "unbanword", "banemote", "unbanemote", "bansticker", "unbansticker",
+            "bangif", "unbangif", "banlist", "warn", "warns", "clearwarn", "maxwarn",
+            "mutetime", "mute", "unmute", "ban", "unban", "purge", "antispam",
+            "blockinvites", "modlog", "modhelp", "memo", "persona", "clear",
+        }
+        self.assertTrue(expected.issubset(prefix_names))
+        self.assertTrue(expected.issubset(tree_names))
+        await bot.close()
+
 
 if __name__ == "__main__":
     unittest.main()
