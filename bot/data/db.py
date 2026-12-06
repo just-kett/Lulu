@@ -51,8 +51,16 @@ def save_message_pair(
     model_content: str,
     bot_id: str = "bot",
     bot_name: str = "LuLu",
-) -> None:
-    messages.save_pair(session_id, user_content, user_author_id, user_author_name, model_content, bot_id, bot_name)
+) -> list[dict]:
+    return messages.save_pair(session_id, user_content, user_author_id, user_author_name, model_content, bot_id, bot_name)
+
+
+def get_session_summary(session_id: str) -> str:
+    return messages.get_session_summary(session_id)
+
+
+def set_session_summary(session_id: str, summary: str) -> None:
+    messages.set_session_summary(session_id, summary)
 
 
 def load_history(session_id: str, max_age_hours: int = HISTORY_TTL_HOURS) -> list[dict]:
@@ -81,8 +89,18 @@ def set_user_notes(
     display_name: str,
     notes: str,
     role_type: str = "member",
+    pinned: bool = False,
 ) -> None:
-    memories.set_user_notes(user_id, display_name, notes, role_type)
+    memories.set_user_notes(user_id, display_name, notes, role_type, pinned=pinned)
+
+
+def update_auto_notes_if_unchanged(
+    user_id: str,
+    expected_notes: str,
+    new_notes: str,
+    display_name: str = "",
+) -> bool:
+    return memories.update_auto_notes_if_unchanged(user_id, expected_notes, new_notes, display_name)
 
 
 def append_user_note(
@@ -90,8 +108,9 @@ def append_user_note(
     new_note: str,
     display_name: str = "",
     role_type: str = "member",
+    pinned: bool = False,
 ) -> tuple[bool, str]:
-    return memories.append_user_note(user_id, new_note, display_name, role_type)
+    return memories.append_user_note(user_id, new_note, display_name, role_type, pinned=pinned)
 
 
 def remove_user_note_at(user_id: str, index_1based: int) -> tuple[bool, str]:
@@ -104,6 +123,38 @@ def reset_user_memory(user_id: str) -> None:
 
 def clear_all_memory_and_history() -> tuple[int, int]:
     return memories.clear_all()
+
+
+def add_episodic_memory(
+    session_id: str,
+    user_id: str,
+    content: str,
+    embedding: list[float] | None,
+) -> None:
+    memories.add_episodic_memory(
+        session_id,
+        user_id,
+        content,
+        embedding,
+        use_pgvector=_schema.pgvector_enabled,
+    )
+
+
+def search_episodic_memories(
+    session_id: str,
+    user_id: str,
+    query_embedding: list[float],
+    limit: int = 3,
+    min_score: float = 0.55,
+) -> list[str]:
+    return memories.search_episodic_memories(
+        session_id,
+        user_id,
+        query_embedding,
+        limit=limit,
+        min_score=min_score,
+        use_pgvector=_schema.pgvector_enabled,
+    )
 
 
 def get_persona_rule(target_name: str = "", user_id: str | None = None) -> str | None:
@@ -183,6 +234,10 @@ def set_guild_antispam(guild_id: str, spam_limit: int, spam_window: int) -> None
 
 def set_guild_block_invites(guild_id: str, enabled: bool) -> None:
     moderation.set_block_invites(guild_id, enabled)
+
+
+def set_guild_mod_log_channel(guild_id: str, channel_id: str) -> None:
+    moderation.set_mod_log_channel(guild_id, channel_id)
 
 
 def health_check() -> bool:

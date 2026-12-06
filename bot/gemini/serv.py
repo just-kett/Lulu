@@ -14,9 +14,13 @@ class GeminiService:
         api_key: str | None = None,
         system_prompt: str = "",
         model_name: str = "gemini-flash-lite-latest",
+        embedding_model: str = "gemini-embedding-001",
+        embedding_dim: int = 768,
     ):
         self.model_name = model_name
         self.system_prompt = system_prompt
+        self.embedding_model = embedding_model
+        self.embedding_dim = embedding_dim
         self.client = genai.Client(api_key=api_key)
 
     @staticmethod
@@ -103,6 +107,61 @@ class GeminiService:
             print(f"[LuLu Condense Error] Lỗi khi tóm tắt ký ức: {e}")
         return existing_notes
 
+    def summarize_conversation(self, existing_summary: str, messages_chunk: list[dict]) -> str:
+        """Gộp bản tóm tắt cũ và đoạn hội thoại sắp cắt thành bản tóm tắt ngắn gọn."""
+        if not messages_chunk:
+            return existing_summary
+        lines = []
+        for item in messages_chunk:
+            content = (item.get("content") or "").strip()
+            if content:
+                role_lbl = "LuLu" if item.get("role") == "model" else "Người dùng"
+                lines.append(f"- {role_lbl}: {content[:240]}")
+        if not lines:
+            return existing_summary
+        transcript = "\n".join(lines[-24:])
+        prev_block = f"Tóm tắt trước đó:\n{existing_summary}\n\n" if existing_summary.strip() else ""
+        instruction = (
+            "Bạn là trợ lý tóm tắt mạch hội thoại cho bot Discord LuLu.\n"
+            f"{prev_block}"
+            "Đoạn hội thoại cũ sắp bị cắt khỏi lịch sử ngắn hạn:\n"
+            f"{transcript}\n\n"
+            "Hãy viết lại MỘT đoạn tóm tắt tiếng Việt ngắn gọn (tối đa 400 ký tự), giữ lại các chủ đề, sự kiện và quyết định quan trọng. "
+            "Không bịa thêm thông tin, chỉ trả về nội dung tóm tắt."
+        )
+        try:
+            output = self.client.models.generate_content(
+                model=self.model_name,
+                contents=instruction,
+            )
+            summary = (output.text or "").strip()
+            if summary:
+                return summary[:500]
+        except Exception as e:
+            print(f"[LuLu Summary Error] Lỗi khi tóm tắt phiên: {e}")
+        return existing_summary
+
+    def embed_text(self, text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[float] | None:
+        """Tạo vector embedding 768 chiều cho truy hồi ký ức ngữ nghĩa."""
+        clean = (text or "").strip()
+        if not clean:
+            return None
+        try:
+            result = self.client.models.embed_content(
+                model=self.embedding_model,
+                contents=clean[:2000],
+                config=types.EmbedContentConfig(
+                    task_type=task_type,
+                    output_dimensionality=self.embedding_dim,
+                ),
+            )
+            embeddings = getattr(result, "embeddings", None) or []
+            if embeddings and getattr(embeddings[0], "values", None):
+                return [float(x) for x in embeddings[0].values]
+        except Exception as e:
+            print(f"[LuLu Embed Error] Không thể tạo embedding: {e}")
+        return None
+
 
 gemini_service = GeminiService(
     api_key=os.getenv("LLM"),
@@ -126,3 +185,11 @@ def ask_llm(
 
 def condense_memories(existing_notes: str) -> str:
     return gemini_service.condense_memories(existing_notes)
+
+
+def summarize_conversation(existing_summary: str, messages_chunk: list[dict]) -> str:
+    return gemini_service.summarize_conversation(existing_summary, messages_chunk)
+
+
+def embed_text(text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[float] | None:
+    return gemini_service.embed_text(text, task_type=task_type)

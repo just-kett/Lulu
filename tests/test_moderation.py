@@ -147,7 +147,7 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
         for field in embed.fields:
             self.assertLessEqual(len(field.value), 1024)
         all_text = "\n".join(f.value for f in embed.fields)
-        for cmd in ("!banword", "!banemote", "!bansticker", "!bangif", "!banlist", "!antispam", "!blockinvites", "!purge", "!modhelp", "!memo", "!persona", "!clear"):
+        for cmd in ("!banword", "!banemote", "!bansticker", "!bangif", "!banlist", "!antispam", "!blockinvites", "!modlog", "!purge", "!modhelp", "!memo", "!persona", "!clear"):
             self.assertIn(cmd, all_text)
         self.assertNotIn("!ask", all_text)
         self.assertEqual(embed.footer.text, "Hỗ trợ cả !lệnh và /lệnh")
@@ -189,6 +189,33 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
         self.cog.engine.spam_tracker[(999, 888)] = self.cog.engine.spam_tracker.get((999, 888), __import__("collections").deque([1.0]))
         self.cog.engine._prune_spam_tracker(now=500.0, max_idle=60.0)
         self.assertNotIn((999, 888), self.cog.engine.spam_tracker)
+
+    async def test_warn_messages_and_mod_log(self):
+        target = self._make_member(uid=777)
+        self.assertIn("spam", self.cog.engine.build_warn_message(target, "Spam tin nhắn liên tục (3 tin trong 5 giây)").lower())
+        self.assertIn("link mời", self.cog.engine.build_warn_message(target, "Gửi link mời Discord không được phép").lower())
+        self.assertIn("biến thái", self.cog.engine.build_warn_message(target, "word").lower())
+
+        log_channel = MagicMock(id=888, mention="<#888>")
+        log_channel.send = AsyncMock()
+        guild = MagicMock(id=100, owner_id=1)
+        guild.get_channel = MagicMock(return_value=log_channel)
+        channel = MagicMock(mention="<#200>")
+        channel.send = AsyncMock()
+        self.cog._filter_cache[100]["mod_log_channel_id"] = "888"
+
+        with patch("cogs.moderation.db.add_warning", return_value=1):
+            await self.cog.engine.record_warn_and_punish(guild, channel, target, "Gửi link mời Discord không được phép")
+            channel.send.assert_awaited_once_with("Chỉ huy <@777>, không được gửi link mời Discord ở đây đâu ạ!")
+            log_channel.send.assert_awaited_once()
+            log_embed = log_channel.send.call_args.kwargs["embed"]
+            self.assertEqual(log_embed.title, "Nhật ký kiểm duyệt")
+
+        ctx = MagicMock(guild=guild, author=self._make_member(uid=1, admin=True), interaction=None)
+        ctx.reply = AsyncMock()
+        with patch("cogs.moderation.db.set_guild_mod_log_channel") as mock_set_log:
+            await self.cog.set_mod_log.callback(self.cog, ctx, "<#888>")
+            mock_set_log.assert_called_once_with("100", "888")
 
 
 if __name__ == "__main__":

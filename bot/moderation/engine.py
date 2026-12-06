@@ -97,6 +97,7 @@ class ModerationEngine:
             "spam_limit": mod_cfg["spam_limit"],
             "spam_window": mod_cfg["spam_window"],
             "block_invites": mod_cfg["block_invites"],
+            "mod_log_channel_id": mod_cfg.get("mod_log_channel_id", ""),
         }
         self.filter_cache[guild_id] = rules
         return rules
@@ -270,6 +271,40 @@ class ModerationEngine:
         except discord.HTTPException as e:
             return False, f"Lỗi Discord API khi ban: {e}"
 
+    @staticmethod
+    def build_warn_message(target: discord.Member | discord.User, reason: str) -> str:
+        lower = (reason or "").lower()
+        if lower.startswith("spam"):
+            return f"Chỉ huy {target.mention}, đừng spam tin nhắn liên tục thế ạ ({reason})!"
+        if "link mời" in lower:
+            return f"Chỉ huy {target.mention}, không được gửi link mời Discord ở đây đâu ạ!"
+        return f"Chỉ huy {target.mention}, đừng có gửi mấy cái biến thái như thế nữa!"
+
+    async def send_mod_log(
+        self,
+        guild: discord.Guild,
+        title: str,
+        fields: list[tuple[str, str]],
+        color: discord.Color = discord.Color.orange(),
+    ) -> None:
+        rules = await self.get_guild_rules(guild.id)
+        raw_cid = str(rules.get("mod_log_channel_id") or "").strip()
+        if not raw_cid.isdigit():
+            return
+        log_channel = guild.get_channel(int(raw_cid))
+        if not log_channel or not hasattr(log_channel, "send"):
+            return
+        embed = discord.Embed(title=title, color=color)
+        for name, value in fields:
+            clean_val = (value or "").strip() or "(trống)"
+            if len(clean_val) > 1024:
+                clean_val = clean_val[:1021] + "..."
+            embed.add_field(name=name, value=clean_val, inline=False)
+        try:
+            await log_channel.send(embed=embed)
+        except discord.DiscordException:
+            pass
+
     async def record_warn_and_punish(
         self,
         guild: discord.Guild,
@@ -277,6 +312,7 @@ class ModerationEngine:
         target: discord.Member | discord.User,
         reason: str,
         warn_message: str | None = None,
+        extra_log_fields: list[tuple[str, str]] | None = None,
     ) -> None:
         warn_count = await asyncio.to_thread(
             db.add_warning,
@@ -288,7 +324,9 @@ class ModerationEngine:
         rules = await self.get_guild_rules(guild.id)
         max_warnings = rules["max_warnings"]
         mute_minutes = rules["mute_minutes"]
-        msg_text = warn_message or f"Chỉ huy {target.mention}, đừng có gửi mấy cái biến thái như thế nữa!"
+        msg_text = warn_message or self.build_warn_message(target, reason)
+        punish_status = f"Cảnh cáo {warn_count}/{max_warnings}"
+        log_color = discord.Color.orange()
 
         if warn_count >= max_warnings:
             mute_reason = f"Đạt giới hạn {max_warnings} lần cảnh cáo ({reason})"
@@ -296,17 +334,40 @@ class ModerationEngine:
             if muted:
                 await asyncio.to_thread(db.clear_active_warnings, str(guild.id), str(target.id))
                 await channel.send(f"Em đã khóa mõm chỉ huy {target.mention} trong {mute_minutes} phút")
+                punish_status = f"Đạt {warn_count}/{max_warnings} → Tự động Mute {mute_minutes} phút"
+                log_color = discord.Color.red()
             else:
                 await channel.send(f"{msg_text} Lulu vẫn chưa thể khóa mõm anh {mute_err}...")
+                punish_status = f"Đạt {warn_count}/{max_warnings} → Mute thất bại ({mute_err})"
         else:
             await channel.send(msg_text)
+
+        log_fields: list[tuple[str, str]] = [
+            ("Thành viên", f"{target.mention} (`{target.id}`)"),
+            ("Kênh", getattr(channel, "mention", str(getattr(channel, "name", "?")))),
+            ("Lý do", reason),
+            ("Xử lý", punish_status),
+        ]
+        if extra_log_fields:
+            log_fields.extend(extra_log_fields)
+        await self.send_mod_log(guild, "Nhật ký kiểm duyệt", log_fields, color=log_color)
 
     async def handle_violation(self, message: discord.Message, reason: str) -> None:
         guild = message.guild
         if not guild:
             return
+        snippet = (getattr(message, "clean_content", None) or getattr(message, "content", "") or "").strip()
+        if len(snippet) > 300:
+            snippet = snippet[:297] + "..."
         try:
             await message.delete()
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
-        await self.record_warn_and_punish(guild, message.channel, message.author, reason)
+        extra_fields = [("Nội dung tin nhắn", snippet)] if snippet else None
+        await self.record_warn_and_punish(
+            guild,
+            message.channel,
+            message.author,
+            reason,
+            extra_log_fields=extra_fields,
+        )

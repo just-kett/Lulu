@@ -84,6 +84,7 @@ class SchemaInitializer:
 
     def __init__(self, pool: DatabasePool):
         self.pool = pool
+        self.pgvector_enabled: bool = False
 
     def ensure_schema(self) -> None:
         with self.pool.connection() as conn:
@@ -113,9 +114,37 @@ class SchemaInitializer:
                     display_name TEXT NOT NULL,
                     role_type TEXT DEFAULT 'member',
                     notes TEXT DEFAULT '',
+                    pinned_notes TEXT DEFAULT '',
                     updated_at TIMESTAMPTZ DEFAULT now()
                 )
                 """
+            )
+            conn.execute("ALTER TABLE user_memories ADD COLUMN IF NOT EXISTS pinned_notes TEXT DEFAULT '';")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS channel_summaries (
+                    session_id TEXT PRIMARY KEY,
+                    summary TEXT DEFAULT '',
+                    updated_at TIMESTAMPTZ DEFAULT now()
+                )
+                """
+            )
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS episodic_memories (
+                    id BIGSERIAL PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    user_id TEXT DEFAULT '',
+                    content TEXT NOT NULL,
+                    embedding_json TEXT DEFAULT '',
+                    created_at TIMESTAMPTZ DEFAULT now()
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_episodic_session_user ON episodic_memories(session_id, user_id, id DESC)"
             )
 
             conn.execute(
@@ -160,6 +189,7 @@ class SchemaInitializer:
                     spam_limit INT DEFAULT 6,
                     spam_window INT DEFAULT 5,
                     block_invites BOOLEAN DEFAULT FALSE,
+                    mod_log_channel_id TEXT DEFAULT '',
                     updated_at TIMESTAMPTZ DEFAULT now()
                 )
                 """
@@ -168,6 +198,7 @@ class SchemaInitializer:
             conn.execute("ALTER TABLE guild_mod_settings ADD COLUMN IF NOT EXISTS spam_limit INT DEFAULT 6;")
             conn.execute("ALTER TABLE guild_mod_settings ADD COLUMN IF NOT EXISTS spam_window INT DEFAULT 5;")
             conn.execute("ALTER TABLE guild_mod_settings ADD COLUMN IF NOT EXISTS block_invites BOOLEAN DEFAULT FALSE;")
+            conn.execute("ALTER TABLE guild_mod_settings ADD COLUMN IF NOT EXISTS mod_log_channel_id TEXT DEFAULT '';")
 
             conn.execute(
                 """
@@ -180,3 +211,16 @@ class SchemaInitializer:
                 """
             )
             conn.execute("ALTER TABLE persona_rules ADD COLUMN IF NOT EXISTS display_label TEXT DEFAULT '';")
+
+            try:
+                conn.execute("SAVEPOINT sp_pgvector;")
+                conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                conn.execute("ALTER TABLE episodic_memories ADD COLUMN IF NOT EXISTS embedding vector(768);")
+                conn.execute("RELEASE SAVEPOINT sp_pgvector;")
+                self.pgvector_enabled = True
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK TO SAVEPOINT sp_pgvector;")
+                except Exception:
+                    pass
+                self.pgvector_enabled = False

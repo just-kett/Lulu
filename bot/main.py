@@ -30,6 +30,7 @@ class CustomBot(commands.Bot):
         self.testing_guild_id = testing_guild_id
 
     async def setup_hook(self) -> None:
+        self.tree.on_error = self.on_app_command_error
         for extension in self.initial_extentions:
             await self.load_extension(extension)
         if self.testing_guild_id:
@@ -50,19 +51,54 @@ class CustomBot(commands.Bot):
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
         if isinstance(error, commands.CommandNotFound):
             return
+        reply_kwargs = {"ephemeral": True} if isinstance(getattr(ctx, "interaction", None), discord.Interaction) else {}
+        if isinstance(error, commands.RangeError):
+            await ctx.reply(
+                f"Giá trị phải nằm trong khoảng `{error.minimum}` đến `{error.maximum}` ạ.",
+                **reply_kwargs,
+            )
+            return
         if isinstance(error, commands.MissingRequiredArgument):
-            await ctx.reply(f"Thiếu tham số `{error.param.name}`. Vui lòng kiểm tra lại cú pháp lệnh nhé ạ.")
+            await ctx.reply(
+                f"Thiếu tham số `{error.param.name}`. Vui lòng kiểm tra lại cú pháp lệnh nhé ạ.",
+                **reply_kwargs,
+            )
             return
         if isinstance(error, commands.MemberNotFound):
-            await ctx.reply("Không tìm thấy thành viên được nhắc tới trong máy chủ này ạ.")
+            await ctx.reply("Không tìm thấy thành viên được nhắc tới trong máy chủ này ạ.", **reply_kwargs)
             return
         if isinstance(error, commands.BadArgument):
-            await ctx.reply("Tham số nhập vào chưa đúng định dạng ạ.")
+            await ctx.reply("Tham số nhập vào chưa đúng định dạng ạ.", **reply_kwargs)
             return
         if isinstance(error, commands.MissingPermissions):
-            await ctx.reply("Bạn không đủ quyền để thực hiện lệnh này ạ.")
+            await ctx.reply("Bạn không đủ quyền để thực hiện lệnh này ạ.", **reply_kwargs)
             return
         print(f"[LuLu Command Error] {ctx.command}: {error}")
+
+    async def on_app_command_error(
+        self,
+        interaction: discord.Interaction,
+        error: discord.app_commands.AppCommandError,
+    ) -> None:
+        if isinstance(error, discord.app_commands.CommandOnCooldown):
+            msg = f"Lệnh đang hồi chiêu, vui lòng chờ `{error.retry_after:.1f}` giây nữa nhé ạ."
+        elif isinstance(error, discord.app_commands.MissingPermissions):
+            msg = "Bạn không đủ quyền để thực hiện lệnh này ạ."
+        elif isinstance(error, discord.app_commands.TransformerError):
+            msg = "Tham số nhập vào chưa đúng định dạng ạ."
+        elif isinstance(error, discord.app_commands.CheckFailure):
+            msg = "Bạn không đủ điều kiện hoặc quyền hạn để dùng lệnh này ạ."
+        else:
+            print(f"[LuLu AppCommand Error] {getattr(interaction.command, 'name', '?')}: {error}")
+            msg = "Đã có lỗi xảy ra khi xử lý lệnh Slash, vui lòng thử lại sau nhé ạ."
+
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except discord.DiscordException:
+            pass
 
 
 def _configure_logging() -> None:

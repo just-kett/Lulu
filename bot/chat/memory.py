@@ -7,7 +7,7 @@ import aiohttp
 import discord
 
 from data import db
-from gemini.serv import condense_memories
+from gemini.serv import condense_memories, embed_text, summarize_conversation
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_IMAGES_PER_REQUEST = 1
@@ -78,6 +78,9 @@ class MemoryService:
         self.emoji_guild_id = emoji_guild_id
         self._max_cached_channels = max_cached_channels
         self._channel_cache: OrderedDict[int, deque[dict]] = OrderedDict()
+        self._last_fetch_too_large = False
+        self._condensing_users: set[str] = set()
+        self._summarizing_sessions: set[str] = set()
 
     @staticmethod
     def get_session_id(message: discord.Message) -> str:
@@ -210,7 +213,12 @@ class MemoryService:
                 del dq[idx]
                 break
 
-    async def get_channel_recent_context(self, message: discord.Message, limit: int = 50) -> str:
+    async def get_channel_recent_context(
+        self,
+        message: discord.Message,
+        limit: int = 25,
+        exclude_texts: set[str] | None = None,
+    ) -> str:
         if not message.guild or not hasattr(message.channel, "history"):
             return ""
 
@@ -218,11 +226,11 @@ class MemoryService:
         msg_id = getattr(message, "id", None)
 
         if isinstance(channel_id, int) and channel_id in self._channel_cache:
-            dq = self._get_or_create_channel_deque(channel_id, limit=limit)
+            dq = self._get_or_create_channel_deque(channel_id, limit=max(limit, 50))
         else:
             seeded: list[dict] = []
             try:
-                async for prev_msg in message.channel.history(limit=limit, before=message):
+                async for prev_msg in message.channel.history(limit=max(limit, 50), before=message):
                     entry = self._format_channel_entry(prev_msg)
                     if entry:
                         seeded.append(entry)
@@ -230,15 +238,16 @@ class MemoryService:
                 return ""
             seeded.reverse()
             if isinstance(channel_id, int):
-                dq = self._get_or_create_channel_deque(channel_id, limit=limit)
+                dq = self._get_or_create_channel_deque(channel_id, limit=max(limit, 50))
                 dq.extend(seeded)
             else:
-                dq = deque(seeded, maxlen=limit)
+                dq = deque(seeded, maxlen=max(limit, 50))
 
+        skip_set = exclude_texts or set()
         recent_lines = [
             f"[{item['author']}]: {item['content']}"
             for item in dq
-            if item.get("id") != msg_id
+            if item.get("id") != msg_id and item.get("content", "").strip().lower() not in skip_set
         ][-limit:]
         if not recent_lines:
             return ""
@@ -247,16 +256,28 @@ class MemoryService:
 
     @staticmethod
     def extract_memory_intent(prompt: str) -> str | None:
+        clean = (prompt or "").strip()
+        lower = clean.lower()
+        if not clean or clean.endswith("?"):
+            return None
+        false_positives = (
+            "có nhớ", "còn nhớ", "nhớ không", "nhớ chưa", "nhớ nổi",
+            "nhớ hồi", "nhớ ngày xưa", "nhớ lúc", "nhớ quá", "nhớ thật",
+            "nhớ em", "nhớ anh", "nhớ bạn", "nhớ cậu", "nhớ nhà",
+        )
+        if any(phrase in lower for phrase in false_positives):
+            return None
+
         patterns = [
-            r'(?:hãy\s+)?nhớ\s+(?:rằng|là|về|cho\s+(?:anh|em|mình|tớ)|giúp\s+(?:anh|em|mình|tớ)|hộ\s+(?:anh|em|mình|tớ)|giùm\s+(?:anh|em|mình|tớ))?\s*[:,-]?\s*(.+)',
-            r'ghi\s+nhớ\s*(?:rằng|là|về)?\s*[:,-]?\s*(.+)',
-            r'remember\s+(?:that|about)?\s*[:,-]?\s*(.+)',
+            r'(?:hãy\s+)?ghi\s+nhớ\s*(?:rằng|là|về)?\s*[:,-]?\s*(.+)',
+            r'(?:hãy\s+)?nhớ\s+(?:rằng|là|giúp\s+(?:anh|em|mình|tớ)|hộ\s+(?:anh|em|mình|tớ)|giùm\s+(?:anh|em|mình|tớ)|cho\s+(?:anh|em|mình|tớ))\s*[:,-]?\s*(.+)',
+            r'\bremember\s+that\s*[:,-]?\s*(.+)',
         ]
         for pat in patterns:
-            m = re.search(pat, prompt, re.IGNORECASE)
+            m = re.search(pat, clean, re.IGNORECASE)
             if m:
                 fact = m.group(1).strip()
-                if len(fact) >= 3:
+                if len(fact) >= 4:
                     return fact
         return None
 
@@ -293,13 +314,69 @@ class MemoryService:
         return None
 
     async def condense_user_memory(self, user_id: str, display_name: str, current_notes: str) -> None:
+        if user_id in self._condensing_users or not current_notes.strip():
+            return
+        self._condensing_users.add(user_id)
         try:
             condensed = await asyncio.to_thread(condense_memories, current_notes)
             if condensed and condensed != current_notes:
-                await asyncio.to_thread(db.set_user_notes, user_id, display_name, condensed)
-                print(f"[LuLu Memory] Đã cô đọng hồ sơ {display_name} thành công: {condensed}")
+                updated = await asyncio.to_thread(
+                    db.update_auto_notes_if_unchanged,
+                    user_id,
+                    current_notes,
+                    condensed,
+                    display_name,
+                )
+                if updated:
+                    print(f"[LuLu Memory] Đã cô đọng hồ sơ {display_name} thành công: {condensed}")
         except Exception as e:
             print(f"[LuLu Memory] Lỗi khi cô đọng hồ sơ cho {display_name}: {e}")
+        finally:
+            self._condensing_users.discard(user_id)
+
+    async def roll_session_summary(self, session_id: str, pruned_rows: list[dict]) -> None:
+        if not pruned_rows or session_id in self._summarizing_sessions:
+            return
+        self._summarizing_sessions.add(session_id)
+        try:
+            old_summary = await asyncio.to_thread(db.get_session_summary, session_id)
+            new_summary = await asyncio.to_thread(summarize_conversation, old_summary, pruned_rows)
+            if new_summary and new_summary != old_summary:
+                await asyncio.to_thread(db.set_session_summary, session_id, new_summary)
+                await self.store_episodic_memory(session_id, "", new_summary)
+        except Exception as e:
+            print(f"[LuLu Summary] Lỗi khi cập nhật tóm tắt kênh {session_id}: {e}")
+        finally:
+            self._summarizing_sessions.discard(session_id)
+
+    async def store_episodic_memory(self, session_id: str, user_id: str, content: str) -> None:
+        clean = (content or "").strip()
+        if len(clean) < 8:
+            return
+        try:
+            vec = await asyncio.to_thread(embed_text, clean, "RETRIEVAL_DOCUMENT")
+            if vec:
+                await asyncio.to_thread(db.add_episodic_memory, session_id, user_id, clean, vec)
+        except Exception:
+            pass
+
+    async def retrieve_episodic_memories(
+        self,
+        session_id: str,
+        user_id: str,
+        query: str,
+        limit: int = 3,
+    ) -> list[str]:
+        clean = (query or "").strip()
+        if len(clean) < 6:
+            return []
+        try:
+            q_vec = await asyncio.to_thread(embed_text, clean, "RETRIEVAL_QUERY")
+            if not q_vec:
+                return []
+            return await asyncio.to_thread(db.search_episodic_memories, session_id, user_id, q_vec, limit)
+        except Exception:
+            return []
 
     @staticmethod
     def sanitize_history_for_llm(history: list[dict]) -> list[dict]:
@@ -347,6 +424,7 @@ class MemoryService:
         return f"[{prefix}: {names}]"
 
     async def _fetch_image_from_url(self, url: str) -> tuple[bytes, str] | None:
+        self._last_fetch_too_large = False
         if not _is_safe_public_url(url):
             return None
 
@@ -359,6 +437,7 @@ class MemoryService:
                 if resp.status != 200 or not _is_safe_public_url(str(resp.url)):
                     return None
                 if resp.content_length and resp.content_length > MAX_IMAGE_BYTES:
+                    self._last_fetch_too_large = True
                     return None
 
                 raw_ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -374,6 +453,7 @@ class MemoryService:
                 async for chunk in resp.content.iter_chunked(65536):
                     buf.extend(chunk)
                     if len(buf) > MAX_IMAGE_BYTES:
+                        self._last_fetch_too_large = True
                         return None
                 if buf:
                     return bytes(buf), mime
@@ -384,17 +464,25 @@ class MemoryService:
                 await session.close()
         return None
 
-    async def _extract_visual_from_message(self, msg: discord.Message | None) -> tuple[bytes, str] | None:
+    async def _extract_visual_with_meta(self, msg: discord.Message | None) -> tuple[tuple[bytes, str] | None, int, int]:
         if msg is None:
-            return None
+            return None, 0, 0
+
+        chosen: tuple[bytes, str] | None = None
+        oversize_count = 0
+        extra_count = 0
 
         for att in getattr(msg, "attachments", []) or []:
             ctype = (getattr(att, "content_type", "") or "").split(";", 1)[0].strip().lower()
             fname = (getattr(att, "filename", "") or "").lower()
             size = getattr(att, "size", 0) or 0
-            if size > MAX_IMAGE_BYTES:
-                continue
             if ctype not in SUPPORTED_IMAGE_TYPES and not fname.endswith(SUPPORTED_IMAGE_EXTS):
+                continue
+            if size > MAX_IMAGE_BYTES:
+                oversize_count += 1
+                continue
+            if chosen is not None:
+                extra_count += 1
                 continue
             if ctype == "image/jpg":
                 ctype = "image/jpeg"
@@ -402,8 +490,11 @@ class MemoryService:
                 ctype = _infer_mime_from_name(fname) or "image/jpeg"
             try:
                 data = await att.read()
-                if data and len(data) <= MAX_IMAGE_BYTES:
-                    return data, ctype
+                if data:
+                    if len(data) > MAX_IMAGE_BYTES:
+                        oversize_count += 1
+                    else:
+                        chosen = (data, ctype)
             except Exception:
                 continue
 
@@ -411,17 +502,25 @@ class MemoryService:
             fmt = getattr(sticker, "format", None)
             if fmt == discord.StickerFormatType.lottie:
                 continue
+            if chosen is not None:
+                extra_count += 1
+                continue
             mime = "image/gif" if fmt == discord.StickerFormatType.gif else "image/png"
             try:
                 data = await sticker.read()
-                if data and len(data) <= MAX_IMAGE_BYTES:
-                    return data, mime
+                if data:
+                    if len(data) > MAX_IMAGE_BYTES:
+                        oversize_count += 1
+                    else:
+                        chosen = (data, mime)
             except Exception:
                 sticker_url = getattr(sticker, "url", None)
                 if sticker_url:
                     fetched = await self._fetch_image_from_url(sticker_url)
                     if fetched:
-                        return fetched
+                        chosen = fetched
+                    elif self._last_fetch_too_large:
+                        oversize_count += 1
 
         embed_urls: list[str] = []
         for emb in getattr(msg, "embeds", []) or []:
@@ -432,26 +531,54 @@ class MemoryService:
                     embed_urls.append(media_url)
 
         for emb_url in embed_urls:
+            if chosen is not None:
+                extra_count += 1
+                continue
             fetched = await self._fetch_image_from_url(emb_url)
             if fetched:
-                return fetched
+                chosen = fetched
+            elif self._last_fetch_too_large:
+                oversize_count += 1
 
         content = getattr(msg, "content", "") or ""
         for raw_url in URL_RE.findall(content):
             clean_url = raw_url.strip("<>").rstrip(".,!?)")
-            if _infer_mime_from_name(clean_url):
-                fetched = await self._fetch_image_from_url(clean_url)
-                if fetched:
-                    return fetched
+            if not _infer_mime_from_name(clean_url):
+                continue
+            if chosen is not None:
+                if clean_url not in embed_urls:
+                    extra_count += 1
+                continue
+            fetched = await self._fetch_image_from_url(clean_url)
+            if fetched:
+                chosen = fetched
+            elif self._last_fetch_too_large:
+                oversize_count += 1
 
-        return None
+        return chosen, oversize_count, extra_count
+
+    async def _extract_visual_from_message(self, msg: discord.Message | None) -> tuple[bytes, str] | None:
+        visual, _, _ = await self._extract_visual_with_meta(msg)
+        return visual
+
+    async def extract_images_with_meta(
+        self,
+        message: discord.Message,
+        replied_message: discord.Message | None = None,
+    ) -> tuple[list[tuple[bytes, str]], dict[str, int]]:
+        visual, oversize, extra = await self._extract_visual_with_meta(message)
+        if visual is None and replied_message is not None:
+            rep_visual, rep_oversize, rep_extra = await self._extract_visual_with_meta(replied_message)
+            visual = rep_visual
+            oversize += rep_oversize
+            extra += rep_extra
+        images = [visual] if visual is not None else []
+        return images, {"oversize_count": oversize, "extra_count": extra}
 
     async def extract_images(
         self,
         message: discord.Message,
         replied_message: discord.Message | None = None,
     ) -> list[tuple[bytes, str]]:
-        visual = await self._extract_visual_from_message(message)
-        if visual is None and replied_message is not None:
-            visual = await self._extract_visual_from_message(replied_message)
-        return [visual] if visual is not None else []
+        images, _ = await self.extract_images_with_meta(message, replied_message=replied_message)
+        return images
