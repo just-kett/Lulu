@@ -5,10 +5,17 @@ from data.repositories.base import BaseRepository
 class MessageRepository(BaseRepository):
     """Quản lý lịch sử hội thoại ngắn hạn theo session, TTL và tóm tắt phiên."""
 
-    def __init__(self, pool: DatabasePool, max_messages: int = 36, ttl_hours: int = 24):
+    def __init__(
+        self,
+        pool: DatabasePool,
+        max_messages: int = 36,
+        ttl_hours: int = 24,
+        prune_batch_size: int = 12,
+    ):
         super().__init__(pool)
         self.max_messages = max_messages
         self.ttl_hours = ttl_hours
+        self.prune_batch_size = max(1, prune_batch_size)
 
     def save_single(
         self,
@@ -54,6 +61,14 @@ class MessageRepository(BaseRepository):
             return self._prune(conn, session_id)
 
     def _prune(self, conn, session_id: str) -> list[dict]:
+        count_row = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE user_id = %s",
+            (session_id,),
+        ).fetchone()
+        total = count_row[0] if count_row and count_row[0] else 0
+        if total < self.max_messages + self.prune_batch_size:
+            return []
+
         rows = conn.execute(
             """
             SELECT role, content FROM messages

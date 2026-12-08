@@ -669,6 +669,45 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.images, [])
         self.assertEqual(res.to_meta_dict(), {"oversize_count": 0, "extra_count": 0})
 
+    async def test_batch_pruning_and_episodic_dedup(self):
+        from data.repositories.messages import MessageRepository
+
+        repo = MessageRepository(MagicMock(), max_messages=36, prune_batch_size=12)
+        conn_under = MagicMock()
+        conn_under.execute.return_value.fetchone.return_value = (46,)
+        self.assertEqual(repo._prune(conn_under, "channel_200"), [])
+        self.assertEqual(conn_under.execute.call_count, 1)
+
+        conn_batch = MagicMock()
+        conn_batch.execute.return_value.fetchone.return_value = (48,)
+        conn_batch.execute.return_value.fetchall.return_value = [
+            ("user", "tin 1"),
+            ("model", "tin 2"),
+        ]
+        pruned = repo._prune(conn_batch, "channel_200")
+        self.assertEqual(pruned, [{"role": "user", "content": "tin 1"}, {"role": "model", "content": "tin 2"}])
+        self.assertEqual(conn_batch.execute.call_count, 3)
+
+        mem = MemoryService(MagicMock(web_client=None))
+        old_sum = "Chiều nay cả đội Gray Raven bàn kế hoạch đi uống trà sữa và tổng kết nhiệm vụ tuần."
+        near_dup_sum = "Chiều nay cả đội Gray Raven bàn kế hoạch đi uống trà sữa và tổng kết nhiệm vụ tuần nhé."
+        with patch("chat.memory.db.get_session_summary", return_value=old_sum), \
+             patch("chat.memory.summarize_conversation", return_value=near_dup_sum), \
+             patch("chat.memory.db.set_session_summary") as mock_set_sum, \
+             patch.object(mem, "store_episodic_memory", new_callable=AsyncMock) as mock_ep:
+            await mem.roll_session_summary("channel_200", [{"role": "user", "content": "gửi sticker"}])
+            mock_set_sum.assert_called_once_with("channel_200", near_dup_sum)
+            mock_ep.assert_not_awaited()
+
+        new_event_sum = "Tối nay Kett hẹn mọi người 21h chiến boss mới trong PGR."
+        with patch("chat.memory.db.get_session_summary", return_value=old_sum), \
+             patch("chat.memory.summarize_conversation", return_value=new_event_sum), \
+             patch("chat.memory.db.set_session_summary") as mock_set_sum2, \
+             patch.object(mem, "store_episodic_memory", new_callable=AsyncMock) as mock_ep2:
+            await mem.roll_session_summary("channel_200", [{"role": "user", "content": "21h chiến boss nhé"}])
+            mock_set_sum2.assert_called_once_with("channel_200", new_event_sum)
+            mock_ep2.assert_awaited_once_with("channel_200", "", new_event_sum)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -145,7 +145,8 @@ class GeminiService:
             f"{prev_block}"
             "Đoạn hội thoại cũ sắp bị cắt khỏi lịch sử ngắn hạn:\n"
             f"{transcript}\n\n"
-            "Hãy viết lại MỘT đoạn tóm tắt tiếng Việt ngắn gọn (tối đa 400 ký tự), giữ lại các chủ đề, sự kiện và quyết định quan trọng. "
+            "Hãy viết lại MỘT đoạn tóm tắt tiếng Việt ngắn gọn (tối đa 400 ký tự), giữ lại các chủ đề, sự kiện và quyết định quan trọng; "
+            "bỏ qua các lượt gửi sticker, GIF hoặc chào hỏi xã giao không có thông tin đáng nhớ. "
             "Không bịa thêm thông tin, chỉ trả về nội dung tóm tắt."
         )
         try:

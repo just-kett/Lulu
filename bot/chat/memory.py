@@ -314,6 +314,14 @@ class MemoryService:
         finally:
             self._condensing_users.discard(user_id)
 
+    @staticmethod
+    def _is_near_duplicate_text(first: str, second: str, threshold: float = 0.85) -> bool:
+        w1 = set(re.findall(r"\w+", (first or "").lower()))
+        w2 = set(re.findall(r"\w+", (second or "").lower()))
+        if not w1 or not w2:
+            return False
+        return (len(w1 & w2) / len(w1 | w2)) >= threshold
+
     async def roll_session_summary(self, session_id: str, pruned_rows: list[dict]) -> None:
         if not pruned_rows or session_id in self._summarizing_sessions:
             return
@@ -324,7 +332,8 @@ class MemoryService:
             new_summary = await asyncio.to_thread(summarize_fn, old_summary, pruned_rows)
             if new_summary and new_summary != old_summary:
                 await asyncio.to_thread(db.set_session_summary, session_id, new_summary)
-                await self.store_episodic_memory(session_id, "", new_summary)
+                if not self._is_near_duplicate_text(old_summary, new_summary):
+                    await self.store_episodic_memory(session_id, "", new_summary)
         except Exception as e:
             print(f"[LuLu Summary] Lỗi khi cập nhật tóm tắt kênh {session_id}: {e}")
         finally:

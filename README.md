@@ -145,7 +145,7 @@ flowchart TD
     EPI -- "Top-3 vector hits (score >= 0.55)" --> PROMPT
 
     NEW["Completed Turn / Explicit Fact / [MEMO:]"] --> MSG
-    MSG -- "Rows pruned (> 36)" --> ROLL["Background summarize_conversation()"]
+    MSG -- "Batch pruned (>= 48 -> trim 12)" --> ROLL["Background summarize_conversation()"]
     ROLL --> SUM
     ROLL --> EPI
     NEW -- "Permission-gated facts" --> AUTO
@@ -159,7 +159,7 @@ flowchart TD
 | Tier | Scope & Storage | Read Behavior per Turn | Write & Maintenance Lifecycle |
 |---|---|---|---|
 | **Tier 1 — Immediate Channel Context** | RAM (`OrderedDict` LRU, max 200 channels, 50 messages/channel) | Fetches up to **25 recent messages** in the guild channel; deduplicates against Tier 2 user texts (`exclude_texts`) | Warmed lazily from Discord `channel.history` on cache miss; kept consistent via `on_message`, `on_message_edit`, and `on_raw_message_delete` |
-| **Tier 2 — Short-Term Session & Rolling Summary** | PostgreSQL (`messages` + `channel_summaries`, keyed by `channel_<id>` or `dm_<user_id>`) | Loads up to **36 messages** within the **24-hour TTL** plus the channel's rolling `summary` | Every `save_message_pair` prunes rows beyond the newest 36; pruned rows trigger background `roll_session_summary` via `summarize_conversation` (capped at 500 chars) |
+| **Tier 2 — Short-Term Session & Rolling Summary** | PostgreSQL (`messages` + `channel_summaries`, keyed by `channel_<id>` or `dm_<user_id>`) | Loads up to **36 messages** within the **24-hour TTL** plus the channel's rolling `summary` | Uses batch pruning: accumulates up to **48 rows** before trimming the oldest **12 messages** back to 36; pruned batches trigger background `roll_session_summary` via `summarize_conversation` (capped at 500 chars) and skip near-duplicate writes to Tier 4 |
 | **Tier 3 — Long-Term User Profiles & Persona Rules** | PostgreSQL (`user_memories` + `persona_rules`, keyed by Discord `user_id`) | Formats `[Cố định]: <pinned_notes> \| [Tự động]: <notes>` for the speaker and up to 3 target users, plus `id:<user_id>` persona rule | `pinned_notes` is written only by Commander via `/memo add\|set\|del`. `notes` is updated by regex intent or AI `[MEMO:]` with permission gating (Commanders can update anyone; members can only record for themselves). When `notes` exceeds 250 chars or 4 `\|` separators, background `condense_user_memory` compacts it using optimistic concurrency (`WHERE COALESCE(notes, '') = expected_notes`) |
 | **Tier 4 — Semantic Episodic Memory** | PostgreSQL (`episodic_memories`, max 200 rows/session) | Queries `gemini-embedding-001` (`RETRIEVAL_QUERY`, 768 dims) when prompt length `>= 6`, returning up to **3 memories** with cosine similarity `>= 0.55` | Populated asynchronously (`RETRIEVAL_DOCUMENT`) from new user notes, pinned memos, and rolled channel summaries. Uses `pgvector` `<=>` distance when the `vector` extension is available, automatically falling back to pure-Python cosine similarity over `embedding_json` |
 

@@ -9,13 +9,19 @@ load_dotenv()
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 MAX_MESSAGES = 36
+PRUNE_BATCH_SIZE = 12
 HISTORY_TTL_HOURS = 24
 MAX_CONN_AGE_SECONDS = 240
 
 pool = DatabasePool(DATABASE_URL, max_size=4, max_conn_age=MAX_CONN_AGE_SECONDS)
 _POOL = pool._pool
 _schema = SchemaInitializer(pool)
-messages = MessageRepository(pool, max_messages=MAX_MESSAGES, ttl_hours=HISTORY_TTL_HOURS)
+messages = MessageRepository(
+    pool,
+    max_messages=MAX_MESSAGES,
+    ttl_hours=HISTORY_TTL_HOURS,
+    prune_batch_size=PRUNE_BATCH_SIZE,
+)
 memories = MemoryRepository(pool)
 moderation = ModerationRepository(pool)
 
