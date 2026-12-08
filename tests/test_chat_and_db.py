@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import os
 import sys
 from types import SimpleNamespace
@@ -8,9 +9,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "bot
 
 import discord
 from chat.memory import MAX_IMAGE_BYTES, MemoryService
+from chat.prompt_builder import PromptBuilder
 from cogs.chat import Chat, _split_discord_message
+from config import BotConfig
 from data import db
-from gemini.serv import GeminiService, _to_contents, ask_llm
+from gemini.serv import GeminiService, _to_contents, ask_llm, search_llm
 import server
 
 
@@ -588,7 +591,18 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
             mock_set_sum.assert_called_once_with("channel_200", "Tóm tắt mới")
             mock_ep.assert_awaited_once_with("channel_200", "", "Tóm tắt mới")
 
-    def test_ask_llm_google_search_and_grounding_sources(self):
+    def test_ask_llm_chat_has_no_search_tool(self):
+        output = SimpleNamespace(text="Chào Chỉ huy ạ!", candidates=[])
+        with patch("gemini.serv.client.models.generate_content", return_value=output) as mock_gen:
+            ans = ask_llm(
+                prompt="chào em",
+                history=[{"role": "user", "content": "chào em"}],
+            )
+            self.assertEqual(ans, "Chào Chỉ huy ạ!")
+            sent_cfg = mock_gen.call_args.kwargs["config"]
+            self.assertIsNone(sent_cfg.tools)
+
+    def test_search_llm_uses_google_search_and_extracts_sources(self):
         chunks = [
             SimpleNamespace(web=SimpleNamespace(title="Bad [JS] Link", domain="evil.test", uri="javascript:alert(1)")),
             SimpleNamespace(web=SimpleNamespace(title="Ftp Link", domain="ftp.test", uri="ftp://files.example.com/a")),
@@ -602,21 +616,26 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
             text="Thông tin mới nhất đã có ạ.",
             candidates=[
                 SimpleNamespace(
-                    grounding_metadata=SimpleNamespace(grounding_chunks=chunks),
+                    grounding_metadata=SimpleNamespace(
+                        grounding_chunks=chunks,
+                        web_search_queries=["pgr global patch 3.0", " "],
+                    ),
                 )
             ],
         )
         with patch("gemini.serv.client.models.generate_content", return_value=real_output) as mock_gen:
-            text, sources = ask_llm(
-                prompt="cập nhật mới nhất?",
-                history=[{"role": "user", "content": "cập nhật mới nhất?"}],
-                return_sources=True,
+            text, sources, queries = search_llm(
+                "cập nhật mới nhất?",
+                current_time_text="Thứ Tư, ngày 09 tháng 12 năm 2026, 00:12 (UTC+7)",
             )
             self.assertEqual(text, "Thông tin mới nhất đã có ạ.")
+            self.assertEqual(queries, ["pgr global patch 3.0"])
+            self.assertEqual(mock_gen.call_args.kwargs["model"], "gemini-2.5-flash")
             sent_cfg = mock_gen.call_args.kwargs["config"]
             self.assertIsNotNone(sent_cfg.tools)
             self.assertEqual(len(sent_cfg.tools), 1)
             self.assertIsNotNone(sent_cfg.tools[0].google_search)
+            self.assertIn("THỜI GIAN HIỆN TẠI:", sent_cfg.system_instruction)
             self.assertEqual(len(sources), 3)
             self.assertEqual(sources[0], ("PGR Global Patch 3.0 News", "https://pgr.example.com/patch-3"))
             self.assertEqual(sources[1], ("kuro.example.org", "https://kuro.example.org/events"))
@@ -635,39 +654,127 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
 
         mock_magic_output = MagicMock(text="Chào Chỉ huy!")
         self.assertEqual(GeminiService.extract_grounding_sources(mock_magic_output), [])
+        self.assertEqual(GeminiService.extract_search_queries(mock_magic_output), [])
 
-    def test_ask_llm_google_search_fallback_and_disable(self):
-        fallback_output = SimpleNamespace(text="Trả lời không cần search ạ.", candidates=[])
+        fallback_404_output = SimpleNamespace(
+            text="Đã tìm qua flash-lite.",
+            candidates=[SimpleNamespace(grounding_metadata=SimpleNamespace(grounding_chunks=[], web_search_queries=["test"]))],
+        )
         with patch(
             "gemini.serv.client.models.generate_content",
-            side_effect=[RuntimeError("tool unsupported"), fallback_output],
-        ) as mock_gen:
-            text, sources = ask_llm(
-                prompt="chào",
-                history=[{"role": "user", "content": "chào"}],
-                use_search=True,
-                return_sources=True,
-            )
-            self.assertEqual(text, "Trả lời không cần search ạ.")
+            side_effect=[RuntimeError("404 model not found"), fallback_404_output],
+        ) as mock_gen_404:
+            text, sources, queries = search_llm("test", model_name="missing-model")
+            self.assertEqual(text, "Đã tìm qua flash-lite.")
             self.assertEqual(sources, [])
-            self.assertEqual(mock_gen.call_count, 2)
-            self.assertIsNotNone(mock_gen.call_args_list[0].kwargs["config"].tools)
-            self.assertIsNone(mock_gen.call_args_list[1].kwargs["config"].tools)
+            self.assertEqual(queries, ["test"])
+            self.assertEqual(mock_gen_404.call_count, 2)
+            self.assertEqual(mock_gen_404.call_args_list[0].kwargs["model"], "missing-model")
+            self.assertEqual(mock_gen_404.call_args_list[1].kwargs["model"], "gemini-flash-lite-latest")
+            self.assertIsNotNone(mock_gen_404.call_args_list[1].kwargs["config"].tools)
 
-        with patch("gemini.serv.client.models.generate_content", return_value=fallback_output) as mock_gen_off:
-            text, sources = ask_llm(
-                prompt="chào",
-                history=[{"role": "user", "content": "chào"}],
-                use_search=False,
-                return_sources=True,
-            )
-            self.assertEqual(text, "Trả lời không cần search ạ.")
-            self.assertEqual(sources, [])
-            mock_gen_off.assert_called_once()
-            self.assertIsNone(mock_gen_off.call_args.kwargs["config"].tools)
+        with patch(
+            "gemini.serv.client.models.generate_content",
+            side_effect=RuntimeError("429 RESOURCE_EXHAUSTED"),
+        ):
+            with self.assertRaises(RuntimeError):
+                search_llm("test")
 
-    async def test_chat_appends_grounding_sources_without_polluting_db(self):
+    async def test_slash_search_command_formats_sources_and_errors(self):
+        cfg = BotConfig(
+            discord_token="t",
+            database_url="postgresql://x",
+            llm_api_key="k",
+            system_prompt="",
+            commander_id=100,
+            emoji_guild_id=None,
+            enable_search_grounding=True,
+            search_model="gemini-2.5-flash",
+            timezone_name="Asia/Ho_Chi_Minh",
+        )
         bot = MagicMock()
+        bot.config = cfg
+        bot.user = SimpleNamespace(id=999, name="LuLu", display_name="LuLu")
+        bot.guilds = []
+        bot.emojis = []
+        cog = Chat(bot)
+        cog.commander_id = 100
+
+        cmd = SimpleNamespace(id=100, bot=False, name="kett", display_name="Kett")
+        ctx = MagicMock(
+            guild=SimpleNamespace(id=1, name="TestGuild"),
+            channel=MagicMock(id=200),
+            author=cmd,
+            interaction=None,
+            message=MagicMock(id=1),
+        )
+        ctx.reply = AsyncMock()
+        ctx.send = AsyncMock()
+
+        with patch("cogs.chat_commands.db.save_message_pair") as mock_save, \
+             patch(
+                 "cogs.chat_commands.search_llm",
+                 return_value=("Bản cập nhật mới đã ra mắt ạ!", [("PGR News", "https://example.com/patch")], ["pgr patch"]),
+             ) as mock_search:
+            await cog.search_web.callback(cog, ctx, query="pgr patch mới")
+            mock_search.assert_called_once()
+            self.assertIn("UTC+7", mock_search.call_args.kwargs["current_time_text"])
+            self.assertEqual(mock_search.call_args.kwargs["model_name"], "gemini-2.5-flash")
+            sent = ctx.reply.call_args.args[0]
+            self.assertIn("Bản cập nhật mới đã ra mắt ạ!", sent)
+            self.assertIn("-# Nguồn: [PGR News](<https://example.com/patch>)", sent)
+            mock_save.assert_not_called()
+
+        ctx.reply.reset_mock()
+        cog._user_chat_cooldowns.clear()
+        with patch(
+            "cogs.chat_commands.search_llm",
+            return_value=("Em trả lời chung ạ.", [], []),
+        ):
+            await cog.search_web.callback(cog, ctx, query="hôm nay thế nào")
+            sent_no_query = ctx.reply.call_args.args[0]
+            self.assertIn("Lưu ý: Google Search chưa được model kích hoạt", sent_no_query)
+
+        ctx.reply.reset_mock()
+        cog._user_chat_cooldowns.clear()
+        with patch("cogs.chat_commands.search_llm", side_effect=RuntimeError("quota exceeded")):
+            await cog.search_web.callback(cog, ctx, query="test lỗi")
+            self.assertIn("RuntimeError", ctx.reply.call_args.args[0])
+
+        ctx.reply.reset_mock()
+        cog._user_chat_cooldowns.clear()
+        bot.config = BotConfig(
+            discord_token="t",
+            database_url="postgresql://x",
+            llm_api_key="k",
+            system_prompt="",
+            commander_id=100,
+            emoji_guild_id=None,
+            enable_search_grounding=False,
+        )
+        with patch("cogs.chat_commands.search_llm") as mock_search_disabled:
+            await cog.search_web.callback(cog, ctx, query="tắt search")
+            mock_search_disabled.assert_not_called()
+            self.assertIn("tạm tắt", ctx.reply.call_args.args[0])
+
+    async def test_current_time_injection_and_timezone_fallback(self):
+        utc_now = datetime(2026, 12, 8, 17, 9, tzinfo=timezone.utc)
+        formatted = PromptBuilder.format_current_time("Asia/Ho_Chi_Minh", now=utc_now)
+        self.assertEqual(formatted, "Thứ Tư, ngày 09 tháng 12 năm 2026, 00:09 (UTC+7)")
+
+        fallback_formatted = PromptBuilder.format_current_time("Invalid/Timezone", now=utc_now)
+        self.assertEqual(fallback_formatted, "Thứ Tư, ngày 09 tháng 12 năm 2026, 00:09 (UTC+7)")
+
+        bot = MagicMock()
+        bot.config = BotConfig(
+            discord_token="t",
+            database_url="postgresql://x",
+            llm_api_key="k",
+            system_prompt="",
+            commander_id=100,
+            emoji_guild_id=None,
+            timezone_name="Asia/Ho_Chi_Minh",
+        )
         bot.user = SimpleNamespace(id=999, name="LuLu", display_name="LuLu")
         bot.guilds = []
         bot.emojis = []
@@ -681,15 +788,13 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
         channel.id = 200
         channel.typing.return_value.__aenter__ = AsyncMock()
         channel.typing.return_value.__aexit__ = AsyncMock(return_value=False)
-        channel.send = AsyncMock()
-
         msg = MagicMock(
-            id=501,
+            id=502,
             author=cmd,
             guild=SimpleNamespace(id=1, name="TestGuild", emojis=[]),
             channel=channel,
-            content="hey lulu patch mới có gì?",
-            clean_content="hey lulu patch mới có gì?",
+            content="hey lulu chào em",
+            clean_content="hey lulu chào em",
             mentions=[],
             attachments=[],
             stickers=[],
@@ -697,27 +802,19 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
             reference=None,
             reply=AsyncMock(),
         )
-
         with patch("cogs.chat.db.get_user_memory", return_value={"notes": "", "pinned_notes": ""}), \
              patch("cogs.chat.db.get_persona_rule", return_value=None), \
              patch("cogs.chat.db.load_history", return_value=[]), \
              patch("cogs.chat.db.get_session_summary", return_value=""), \
-             patch("cogs.chat.db.save_message_pair", return_value=[]) as mock_save, \
+             patch("cogs.chat.db.save_message_pair", return_value=[]), \
              patch.object(cog.memory, "retrieve_episodic_memories", new_callable=AsyncMock, return_value=[]), \
              patch.object(cog.memory, "get_channel_recent_context", new_callable=AsyncMock, return_value=""), \
-             patch(
-                 "cogs.chat.ask_llm",
-                 return_value=("Bản cập nhật mới đã ra mắt ạ!", [("PGR News", "https://example.com/patch")]),
-             ):
+             patch("cogs.chat.ask_llm", return_value="Chào Chỉ huy ạ!") as mock_ask:
             await cog.on_message(msg)
-            msg.reply.assert_awaited_once()
-            sent_reply = msg.reply.call_args.args[0]
-            self.assertIn("Bản cập nhật mới đã ra mắt ạ!", sent_reply)
-            self.assertIn("-# Nguồn: [PGR News](<https://example.com/patch>)", sent_reply)
-            mock_save.assert_called_once()
-            saved_bot_reply = mock_save.call_args.args[4]
-            self.assertEqual(saved_bot_reply, "Bản cập nhật mới đã ra mắt ạ!")
-            self.assertNotIn("https://example.com/patch", saved_bot_reply)
+            extra = mock_ask.call_args.kwargs["extra_instruction"]
+            self.assertIn("THỜI GIAN HIỆN TẠI:", extra)
+            self.assertIn("UTC+7", extra)
+            self.assertNotIn("TRA CỨU THỜI GIAN THỰC", extra)
 
 
 if __name__ == "__main__":

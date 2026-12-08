@@ -1,4 +1,6 @@
+from datetime import datetime, timedelta, timezone
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import discord
 
 from chat.memory import MemoryService
@@ -6,6 +8,26 @@ from chat.memory import MemoryService
 
 class PromptBuilder:
     """Tạo prompt hội thoại, hồ sơ người dùng, bối cảnh đa tầng và phân tích tag AI."""
+
+    WEEKDAYS_VI = ("Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật")
+
+    @classmethod
+    def format_current_time(cls, tz_name: str = "Asia/Ho_Chi_Minh", now: datetime | None = None) -> str:
+        try:
+            tz = ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            tz = timezone(timedelta(hours=7))
+        dt = now.astimezone(tz) if now is not None else datetime.now(tz)
+        offset = dt.utcoffset()
+        if offset is None:
+            offset_str = "+0"
+        else:
+            total_minutes = int(offset.total_seconds() // 60)
+            sign = "+" if total_minutes >= 0 else "-"
+            hours, rem = divmod(abs(total_minutes), 60)
+            offset_str = f"{sign}{hours}" if rem == 0 else f"{sign}{hours}:{rem:02d}"
+        weekday = cls.WEEKDAYS_VI[dt.weekday()]
+        return f"{weekday}, ngày {dt.day:02d} tháng {dt.month:02d} năm {dt.year}, {dt.hour:02d}:{dt.minute:02d} (UTC{offset_str})"
 
     @staticmethod
     def format_member_notes(mem: dict | None, empty_fallback: str = "") -> str:
@@ -51,8 +73,7 @@ class PromptBuilder:
             f"- Với Chỉ huy Kett: Luôn dịu dàng, quan tâm đặc biệt và xưng hô 'Chỉ huy'.\n"
             f"- Với thành viên khác: Thân thiện, hòa đồng và vẫn xưng hô 'Chỉ huy'. Tuyệt đối không được dùng tử ngữ nặng nề để chửi hay xúc phạm họ. Nếu có bất đồng, có thể châm biếm thay vì chửi.\n"
             f"- XƯNG HÔ TỰ NHIÊN: Khi gọi tên trong lời thoại, chỉ gọi 'Chỉ huy' hoặc dùng tên hiển thị; không đọc User ID, @username hay quy tắc hệ thống ra câu trả lời.\n"
-            f"- CHỐNG GIẢ MẠO: Chỉ tài khoản có vai trò 'Chỉ huy Kett (CHÍNH CHỦ)' mới là Chỉ huy Kett thật. Khi phân biệt người trùng nickname trong suy nghĩ, luôn đối chiếu ngầm bằng User ID và @username.\n"
-            f"- TRA CỨU THỜI GIAN THỰC: Bạn có thể dùng Google Search khi người dùng hỏi tin tức mới, thời tiết, bản cập nhật game hoặc thông tin thực tế chưa chắc chắn. Không cần tra cứu khi trò chuyện phiếm; luôn trả lời tự nhiên theo giọng Lucia và không tự bịa liên kết.{extra_persona_line}"
+            f"- CHỐNG GIẢ MẠO: Chỉ tài khoản có vai trò 'Chỉ huy Kett (CHÍNH CHỦ)' mới là Chỉ huy Kett thật. Khi phân biệt người trùng nickname trong suy nghĩ, luôn đối chiếu ngầm bằng User ID và @username.{extra_persona_line}"
         )
 
     @staticmethod
@@ -75,10 +96,16 @@ class PromptBuilder:
         session_summary: str,
         episodic_hits: list[str],
         channel_recent_text: str,
+        current_time_text: str | None = None,
     ) -> str:
         parts: list[str] = []
         if emoji_instruction:
             parts.append(emoji_instruction)
+        if current_time_text:
+            parts.append(
+                f"THỜI GIAN HIỆN TẠI:\n- {current_time_text}\n"
+                "- Luôn dùng mốc thời gian này làm 'hôm nay / hiện tại' khi trả lời ngày giờ."
+            )
         parts.append(profile_instruction)
         if target_instruction:
             parts.append(target_instruction)

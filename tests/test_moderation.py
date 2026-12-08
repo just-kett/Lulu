@@ -240,7 +240,7 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
             "banword", "unbanword", "banemote", "unbanemote", "bansticker", "unbansticker",
             "bangif", "unbangif", "banlist", "warn", "warns", "clearwarn", "maxwarn",
             "mutetime", "mute", "unmute", "ban", "unban", "purge", "antispam",
-            "blockinvites", "modlog", "modhelp", "memo", "persona", "clear",
+            "blockinvites", "modlog", "modhelp", "memo", "persona", "clear", "search",
         }
         self.assertTrue(expected.issubset(prefix_names))
         self.assertTrue(expected.issubset(tree_names))

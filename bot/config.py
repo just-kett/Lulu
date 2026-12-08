@@ -32,6 +32,8 @@ class BotConfig:
     commander_id: int | None
     emoji_guild_id: int | None
     enable_search_grounding: bool = True
+    search_model: str = "gemini-2.5-flash"
+    timezone_name: str = "Asia/Ho_Chi_Minh"
     default_status: str = "𝑻𝒉𝒊𝒔 𝒊𝒔 𝑳𝒖𝒄𝒊𝒂, 𝒕𝒉𝒆 𝑮𝒓𝒂𝒚 𝑹𝒂𝒗𝒆𝒏 𝑪𝒂𝒑𝒕𝒂𝒊𝒏."
 
     @classmethod
@@ -45,4 +47,6 @@ class BotConfig:
             commander_id=_parse_optional_int(os.getenv("COMMANDER_ID")),
             emoji_guild_id=_parse_optional_int(os.getenv("EMOJI_GUILD_ID")),
             enable_search_grounding=_parse_bool(os.getenv("ENABLE_SEARCH_GROUNDING"), default=True),
+            search_model=(os.getenv("SEARCH_MODEL") or "").strip() or "gemini-2.5-flash",
+            timezone_name=(os.getenv("BOT_TIMEZONE") or "").strip() or "Asia/Ho_Chi_Minh",
         )

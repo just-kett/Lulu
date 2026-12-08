@@ -30,13 +30,29 @@ class GeminiService:
         embedding_model: str = "gemini-embedding-001",
         embedding_dim: int = 768,
         enable_search_grounding: bool = True,
+        search_model: str = "gemini-2.5-flash",
     ):
         self.model_name = model_name
         self.system_prompt = system_prompt
         self.embedding_model = embedding_model
         self.embedding_dim = embedding_dim
         self.enable_search_grounding = enable_search_grounding
+        self.search_model = search_model
         self.client = genai.Client(api_key=api_key)
+
+    @staticmethod
+    def extract_search_queries(output) -> list[str]:
+        """Trích xuất danh sách truy vấn tìm kiếm thực tế từ grounding_metadata của Gemini."""
+        candidates = getattr(output, "candidates", None)
+        if not isinstance(candidates, list) or not candidates:
+            return []
+        metadata = getattr(candidates[0], "grounding_metadata", None)
+        if metadata is None:
+            return []
+        queries = getattr(metadata, "web_search_queries", None)
+        if not isinstance(queries, list) or not queries:
+            return []
+        return [q.strip() for q in queries if isinstance(q, str) and q.strip()]
 
     @staticmethod
     def extract_grounding_sources(output, max_sources: int = 3) -> list[tuple[str, str]]:
@@ -128,9 +144,7 @@ class GeminiService:
         history: list[dict] | None = None,
         extra_instruction: str | None = None,
         images: list[tuple[bytes, str]] | None = None,
-        use_search: bool | None = None,
-        return_sources: bool = False,
-    ) -> str | tuple[str, list[tuple[str, str]]]:
+    ) -> str:
         if history:
             contents = self.to_contents(history)
         else:
@@ -151,50 +165,76 @@ class GeminiService:
         if extra_instruction:
             sys_instruction = f"{sys_instruction}\n\n{extra_instruction}".strip()
 
-        search_enabled = self.enable_search_grounding if use_search is None else use_search
-        used_search = search_enabled
+        output = self.client.models.generate_content(
+            model=self.model_name,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=sys_instruction,
+                max_output_tokens=1500,
+            ),
+        )
+        try:
+            return (output.text or "").strip()
+        except ValueError:
+            return ""
 
-        if search_enabled:
-            try:
-                output = self.client.models.generate_content(
-                    model=self.model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=sys_instruction,
-                        max_output_tokens=1500,
-                        tools=[types.Tool(google_search=types.GoogleSearch())],
-                    ),
-                )
-            except Exception as e:
-                print(f"[LuLu Search Fallback] Gọi lại không dùng Google Search: {e}")
-                used_search = False
-                output = self.client.models.generate_content(
-                    model=self.model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=sys_instruction,
-                        max_output_tokens=1500,
-                    ),
-                )
-        else:
+    def search(
+        self,
+        query: str,
+        current_time_text: str | None = None,
+        model_name: str | None = None,
+    ) -> tuple[str, list[tuple[str, str]], list[str]]:
+        """Tra cứu thông tin thời gian thực bằng Google Search Grounding trên model chuyên trách."""
+        clean_query = (query or "").strip()
+        if not clean_query:
+            return "", [], []
+
+        sys_parts: list[str] = []
+        if self.system_prompt:
+            sys_parts.append(self.system_prompt)
+        if current_time_text:
+            sys_parts.append(f"THỜI GIAN HIỆN TẠI: {current_time_text}")
+        sys_parts.append(
+            "NHIỆM VỤ TRA CỨU GOOGLE SEARCH:\n"
+            "- BẮT BUỘC sử dụng công cụ Google Search để kiểm chứng và lấy thông tin thực tế mới nhất cho yêu cầu của người dùng.\n"
+            "- Tổng hợp câu trả lời ngắn gọn, chính xác bằng tiếng Việt tự nhiên theo giọng Lucia.\n"
+            "- Không tự bịa ngày tháng, số liệu hoặc đường dẫn URL."
+        )
+        config = types.GenerateContentConfig(
+            system_instruction="\n\n".join(sys_parts),
+            max_output_tokens=1500,
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+        )
+
+        used_model = (model_name or self.search_model).strip() or self.model_name
+        try:
             output = self.client.models.generate_content(
-                model=self.model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=sys_instruction,
-                    max_output_tokens=1500,
-                ),
+                model=used_model,
+                contents=clean_query,
+                config=config,
             )
+        except Exception as e:
+            err_lower = str(e).lower()
+            if used_model != self.model_name and ("404" in err_lower or "not found" in err_lower):
+                print(f"[LuLu Search Fallback] Model {used_model} không khả dụng ({e}), chuyển sang {self.model_name} (giữ Google Search)")
+                used_model = self.model_name
+                output = self.client.models.generate_content(
+                    model=used_model,
+                    contents=clean_query,
+                    config=config,
+                )
+            else:
+                raise
 
         try:
             text = (output.text or "").strip()
         except ValueError:
             text = ""
 
-        if return_sources:
-            sources = self.extract_grounding_sources(output) if used_search else []
-            return text, sources
-        return text
+        sources = self.extract_grounding_sources(output)
+        queries = self.extract_search_queries(output)
+        print(f"[LuLu Search] Model={used_model} | Queries={queries} | Nguồn={len(sources)}")
+        return text, sources, queries
 
     def condense_memories(self, existing_notes: str) -> str:
         """Tự động khử trùng lặp, giải quyết mâu thuẫn và cô đọng hồ sơ cá nhân."""
@@ -282,6 +322,7 @@ gemini_service = GeminiService(
     api_key=os.getenv("LLM"),
     system_prompt=os.getenv("SYSTEM_PROMPT") or "",
     enable_search_grounding=_parse_bool_flag(os.getenv("ENABLE_SEARCH_GROUNDING"), default=True),
+    search_model=(os.getenv("SEARCH_MODEL") or "").strip() or "gemini-2.5-flash",
 )
 client = gemini_service.client
 
@@ -295,16 +336,24 @@ def ask_llm(
     history: list[dict] | None = None,
     extra_instruction: str | None = None,
     images: list[tuple[bytes, str]] | None = None,
-    use_search: bool | None = None,
-    return_sources: bool = False,
-) -> str | tuple[str, list[tuple[str, str]]]:
+) -> str:
     return gemini_service.ask(
         prompt,
         history=history,
         extra_instruction=extra_instruction,
         images=images,
-        use_search=use_search,
-        return_sources=return_sources,
+    )
+
+
+def search_llm(
+    query: str,
+    current_time_text: str | None = None,
+    model_name: str | None = None,
+) -> tuple[str, list[tuple[str, str]], list[str]]:
+    return gemini_service.search(
+        query,
+        current_time_text=current_time_text,
+        model_name=model_name,
     )
 
 
