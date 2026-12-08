@@ -1,9 +1,28 @@
 import os
+from typing import Protocol
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
 load_dotenv()
+
+
+class LLMProvider(Protocol):
+    """Giao diện chuẩn cho nhà cung cấp LLM và Embedding."""
+
+    def ask(
+        self,
+        prompt: str,
+        history: list[dict] | None = None,
+        extra_instruction: str | None = None,
+        images: list[tuple[bytes, str]] | None = None,
+    ) -> str: ...
+
+    def condense_memories(self, existing_notes: str) -> str: ...
+
+    def summarize_conversation(self, existing_summary: str, messages_chunk: list[dict]) -> str: ...
+
+    def embed_text(self, text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[float] | None: ...
 
 
 class GeminiService:

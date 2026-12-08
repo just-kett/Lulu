@@ -8,7 +8,7 @@ from chat import ClearApprovalManager, MemoryService, PromptBuilder, split_disco
 from cogs.base import BaseCog
 from cogs.chat_commands import ChatCommandsMixin
 from data import db
-from gemini.serv import ask_llm
+from gemini.serv import LLMProvider, ask_llm
 
 _split_discord_message = split_discord_message
 
@@ -16,9 +16,18 @@ _split_discord_message = split_discord_message
 class Chat(ChatCommandsMixin, BaseCog):
     """Cog hội thoại AI kết hợp trí nhớ 4 tầng, Vision đa phương thức và điều phối tin nhắn."""
 
-    def __init__(self, bot: commands.Bot):
+    def __init__(
+        self,
+        bot: commands.Bot,
+        llm: LLMProvider | None = None,
+        memory: MemoryService | None = None,
+    ):
         super().__init__(bot)
-        self.memory = MemoryService(bot, emoji_guild_id=self.emoji_guild_id)
+        resolved_llm = llm
+        if resolved_llm is None and isinstance(bot, commands.Bot):
+            resolved_llm = getattr(bot, "llm_provider", None)
+        self.llm = resolved_llm
+        self.memory = memory or MemoryService(bot, emoji_guild_id=self.emoji_guild_id, llm=resolved_llm)
         self.approvals = ClearApprovalManager(cooldown_seconds=3600, approval_ttl_seconds=300)
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._user_chat_cooldowns: dict[int, float] = {}
@@ -285,11 +294,12 @@ class Chat(ChatCommandsMixin, BaseCog):
 
         raw_answer = None
         last_err = None
+        llm_ask = self.llm.ask if self.llm is not None else ask_llm
         async with message.channel.typing():
             for attempt in range(2):
                 try:
                     raw_answer = await asyncio.to_thread(
-                        ask_llm,
+                        llm_ask,
                         prompt=clean_user_prompt,
                         history=llm_history,
                         extra_instruction=full_extra_instruction,

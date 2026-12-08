@@ -1,51 +1,21 @@
 import asyncio
 from collections import OrderedDict, deque
-import ipaddress
 import re
-import urllib.parse
-import aiohttp
 import discord
 
+from chat.media import (
+    MAX_IMAGE_BYTES,
+    MAX_IMAGES_PER_REQUEST,
+    SUPPORTED_IMAGE_EXTS,
+    SUPPORTED_IMAGE_TYPES,
+    URL_RE,
+    MediaExtractionResult,
+    MediaExtractor,
+    _infer_mime_from_name,
+    _is_safe_public_url,
+)
 from data import db
-from gemini.serv import condense_memories, embed_text, summarize_conversation
-
-MAX_IMAGE_BYTES = 12 * 1024 * 1024
-MAX_IMAGES_PER_REQUEST = 1
-SUPPORTED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"}
-SUPPORTED_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
-URL_RE = re.compile(r'https?://[^\s<>()]+', re.IGNORECASE)
-
-
-def _infer_mime_from_name(name: str) -> str | None:
-    lower = (name or "").split("?", 1)[0].split("#", 1)[0].lower()
-    if lower.endswith(".png"):
-        return "image/png"
-    if lower.endswith(".webp"):
-        return "image/webp"
-    if lower.endswith(".gif"):
-        return "image/gif"
-    if lower.endswith((".jpg", ".jpeg")):
-        return "image/jpeg"
-    return None
-
-
-def _is_safe_public_url(url: str) -> bool:
-    try:
-        parsed = urllib.parse.urlparse(url)
-    except Exception:
-        return False
-    if parsed.scheme not in ("http", "https"):
-        return False
-    host = (parsed.hostname or "").strip().lower()
-    if not host or host == "localhost" or host.endswith((".local", ".internal")):
-        return False
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            return False
-    except ValueError:
-        pass
-    return True
+from gemini.serv import LLMProvider, condense_memories, embed_text, summarize_conversation
 
 
 def split_discord_message(text: str, limit: int = 1950) -> list[str]:
@@ -71,13 +41,22 @@ def split_discord_message(text: str, limit: int = 1950) -> list[str]:
 
 
 class MemoryService:
-    """Quản lý trí nhớ 3 tầng, ngữ cảnh kênh chat, emote và trích xuất ảnh đính kèm."""
+    """Quản lý trí nhớ 4 tầng, ngữ cảnh kênh chat và emote máy chủ."""
 
-    def __init__(self, bot: discord.Client, emoji_guild_id: int | None = None, max_cached_channels: int = 200):
+    def __init__(
+        self,
+        bot: discord.Client,
+        emoji_guild_id: int | None = None,
+        max_cached_channels: int = 200,
+        media: MediaExtractor | None = None,
+        llm: LLMProvider | None = None,
+    ):
         self.bot = bot
         self.emoji_guild_id = emoji_guild_id
         self._max_cached_channels = max_cached_channels
         self._channel_cache: OrderedDict[int, deque[dict]] = OrderedDict()
+        self.media = media or MediaExtractor(bot)
+        self.llm = llm
         self._last_fetch_too_large = False
         self._condensing_users: set[str] = set()
         self._summarizing_sessions: set[str] = set()
@@ -318,7 +297,8 @@ class MemoryService:
             return
         self._condensing_users.add(user_id)
         try:
-            condensed = await asyncio.to_thread(condense_memories, current_notes)
+            condense_fn = self.llm.condense_memories if self.llm is not None else condense_memories
+            condensed = await asyncio.to_thread(condense_fn, current_notes)
             if condensed and condensed != current_notes:
                 updated = await asyncio.to_thread(
                     db.update_auto_notes_if_unchanged,
@@ -340,7 +320,8 @@ class MemoryService:
         self._summarizing_sessions.add(session_id)
         try:
             old_summary = await asyncio.to_thread(db.get_session_summary, session_id)
-            new_summary = await asyncio.to_thread(summarize_conversation, old_summary, pruned_rows)
+            summarize_fn = self.llm.summarize_conversation if self.llm is not None else summarize_conversation
+            new_summary = await asyncio.to_thread(summarize_fn, old_summary, pruned_rows)
             if new_summary and new_summary != old_summary:
                 await asyncio.to_thread(db.set_session_summary, session_id, new_summary)
                 await self.store_episodic_memory(session_id, "", new_summary)
@@ -354,7 +335,8 @@ class MemoryService:
         if len(clean) < 8:
             return
         try:
-            vec = await asyncio.to_thread(embed_text, clean, "RETRIEVAL_DOCUMENT")
+            embed_fn = self.llm.embed_text if self.llm is not None else embed_text
+            vec = await asyncio.to_thread(embed_fn, clean, "RETRIEVAL_DOCUMENT")
             if vec:
                 await asyncio.to_thread(db.add_episodic_memory, session_id, user_id, clean, vec)
         except Exception:
@@ -371,7 +353,8 @@ class MemoryService:
         if len(clean) < 6:
             return []
         try:
-            q_vec = await asyncio.to_thread(embed_text, clean, "RETRIEVAL_QUERY")
+            embed_fn = self.llm.embed_text if self.llm is not None else embed_text
+            q_vec = await asyncio.to_thread(embed_fn, clean, "RETRIEVAL_QUERY")
             if not q_vec:
                 return []
             return await asyncio.to_thread(db.search_episodic_memories, session_id, user_id, q_vec, limit)
@@ -402,9 +385,7 @@ class MemoryService:
 
     @staticmethod
     def extract_sticker_labels(message: discord.Message | None) -> list[str]:
-        if message is None:
-            return []
-        return [s.name for s in (getattr(message, "stickers", None) or []) if getattr(s, "name", None)]
+        return MediaExtractor.extract_sticker_labels(message)
 
     @staticmethod
     def format_sticker_tag(
@@ -412,168 +393,24 @@ class MemoryService:
         has_visual: bool,
         is_reply: bool = False,
     ) -> str:
-        stickers = [s for s in (getattr(message, "stickers", None) or []) if getattr(s, "name", None)]
-        if not stickers:
-            return ""
-        names = ", ".join(s.name for s in stickers)
-        only_lottie = all(getattr(s, "format", None) == discord.StickerFormatType.lottie for s in stickers)
-        if not has_visual or only_lottie:
-            prefix = "Sticker được nhắc tới" if is_reply else "Đã gửi sticker động"
-            return f"[{prefix}: {names} (không đọc được ảnh)]"
-        prefix = "Sticker được nhắc tới" if is_reply else "Đã gửi sticker"
-        return f"[{prefix}: {names}]"
+        return MediaExtractor.format_sticker_tag(message, has_visual=has_visual, is_reply=is_reply)
 
     async def _fetch_image_from_url(self, url: str) -> tuple[bytes, str] | None:
-        self._last_fetch_too_large = False
-        if not _is_safe_public_url(url):
-            return None
-
-        shared_client = getattr(self.bot, "web_client", None)
-        owns_client = shared_client is None or getattr(shared_client, "closed", False)
-        session = aiohttp.ClientSession() if owns_client else shared_client
-        timeout = aiohttp.ClientTimeout(total=5)
-        try:
-            async with session.get(url, timeout=timeout, allow_redirects=True) as resp:
-                if resp.status != 200 or not _is_safe_public_url(str(resp.url)):
-                    return None
-                if resp.content_length and resp.content_length > MAX_IMAGE_BYTES:
-                    self._last_fetch_too_large = True
-                    return None
-
-                raw_ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                if raw_ctype == "image/jpg":
-                    raw_ctype = "image/jpeg"
-                mime = raw_ctype if raw_ctype in SUPPORTED_IMAGE_TYPES else None
-                if mime is None and raw_ctype in ("", "application/octet-stream", "binary/octet-stream"):
-                    mime = _infer_mime_from_name(str(resp.url))
-                if mime is None:
-                    return None
-
-                buf = bytearray()
-                async for chunk in resp.content.iter_chunked(65536):
-                    buf.extend(chunk)
-                    if len(buf) > MAX_IMAGE_BYTES:
-                        self._last_fetch_too_large = True
-                        return None
-                if buf:
-                    return bytes(buf), mime
-        except Exception:
-            return None
-        finally:
-            if owns_client:
-                await session.close()
-        return None
-
-    async def _extract_visual_with_meta(self, msg: discord.Message | None) -> tuple[tuple[bytes, str] | None, int, int]:
-        if msg is None:
-            return None, 0, 0
-
-        chosen: tuple[bytes, str] | None = None
-        oversize_count = 0
-        extra_count = 0
-
-        for att in getattr(msg, "attachments", []) or []:
-            ctype = (getattr(att, "content_type", "") or "").split(";", 1)[0].strip().lower()
-            fname = (getattr(att, "filename", "") or "").lower()
-            size = getattr(att, "size", 0) or 0
-            if ctype not in SUPPORTED_IMAGE_TYPES and not fname.endswith(SUPPORTED_IMAGE_EXTS):
-                continue
-            if size > MAX_IMAGE_BYTES:
-                oversize_count += 1
-                continue
-            if chosen is not None:
-                extra_count += 1
-                continue
-            if ctype == "image/jpg":
-                ctype = "image/jpeg"
-            elif ctype not in SUPPORTED_IMAGE_TYPES:
-                ctype = _infer_mime_from_name(fname) or "image/jpeg"
-            try:
-                data = await att.read()
-                if data:
-                    if len(data) > MAX_IMAGE_BYTES:
-                        oversize_count += 1
-                    else:
-                        chosen = (data, ctype)
-            except Exception:
-                continue
-
-        for sticker in getattr(msg, "stickers", []) or []:
-            fmt = getattr(sticker, "format", None)
-            if fmt == discord.StickerFormatType.lottie:
-                continue
-            if chosen is not None:
-                extra_count += 1
-                continue
-            mime = "image/gif" if fmt == discord.StickerFormatType.gif else "image/png"
-            try:
-                data = await sticker.read()
-                if data:
-                    if len(data) > MAX_IMAGE_BYTES:
-                        oversize_count += 1
-                    else:
-                        chosen = (data, mime)
-            except Exception:
-                sticker_url = getattr(sticker, "url", None)
-                if sticker_url:
-                    fetched = await self._fetch_image_from_url(sticker_url)
-                    if fetched:
-                        chosen = fetched
-                    elif self._last_fetch_too_large:
-                        oversize_count += 1
-
-        embed_urls: list[str] = []
-        for emb in getattr(msg, "embeds", []) or []:
-            for attr in ("image", "thumbnail"):
-                media = getattr(emb, attr, None)
-                media_url = getattr(media, "url", None) if media else None
-                if media_url and media_url not in embed_urls:
-                    embed_urls.append(media_url)
-
-        for emb_url in embed_urls:
-            if chosen is not None:
-                extra_count += 1
-                continue
-            fetched = await self._fetch_image_from_url(emb_url)
-            if fetched:
-                chosen = fetched
-            elif self._last_fetch_too_large:
-                oversize_count += 1
-
-        content = getattr(msg, "content", "") or ""
-        for raw_url in URL_RE.findall(content):
-            clean_url = raw_url.strip("<>").rstrip(".,!?)")
-            if not _infer_mime_from_name(clean_url):
-                continue
-            if chosen is not None:
-                if clean_url not in embed_urls:
-                    extra_count += 1
-                continue
-            fetched = await self._fetch_image_from_url(clean_url)
-            if fetched:
-                chosen = fetched
-            elif self._last_fetch_too_large:
-                oversize_count += 1
-
-        return chosen, oversize_count, extra_count
-
-    async def _extract_visual_from_message(self, msg: discord.Message | None) -> tuple[bytes, str] | None:
-        visual, _, _ = await self._extract_visual_with_meta(msg)
-        return visual
+        res = await self.media.fetch_image_from_url(url)
+        self._last_fetch_too_large = self.media._last_fetch_too_large
+        return res
 
     async def extract_images_with_meta(
         self,
         message: discord.Message,
         replied_message: discord.Message | None = None,
     ) -> tuple[list[tuple[bytes, str]], dict[str, int]]:
-        visual, oversize, extra = await self._extract_visual_with_meta(message)
-        if visual is None and replied_message is not None:
-            rep_visual, rep_oversize, rep_extra = await self._extract_visual_with_meta(replied_message)
-            visual = rep_visual
-            oversize += rep_oversize
-            extra += rep_extra
-        images = [visual] if visual is not None else []
-        return images, {"oversize_count": oversize, "extra_count": extra}
+        result = await self.media.extract_with_meta(
+            message,
+            replied_message=replied_message,
+            fetch_fn=self._fetch_image_from_url,
+        )
+        return result.images, result.to_meta_dict()
 
     async def extract_images(
         self,

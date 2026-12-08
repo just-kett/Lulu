@@ -30,15 +30,17 @@ bot/
 │   ├── moderation_filters.py    # Content ban/allow list management commands
 │   └── moderation_actions.py    # Warn, mute, ban, purge, anti-spam, invite blocker, mod-log commands
 ├── chat/
-│   ├── memory.py                # MemoryService: 4-tier context retrieval, Vision extraction, emote mapping
+│   ├── media.py                 # MediaExtractor & MediaExtractionResult (SSRF-safe attachment/GIF/sticker extraction)
+│   ├── memory.py                # MemoryService: 4-tier context retrieval, session summaries, emote mapping
 │   ├── prompt_builder.py        # PromptBuilder: multi-section instruction assembly, anti-impersonation, tag parser
 │   └── approval.py              # ClearApprovalManager + Discord UI Button views (ClearApprovalView, ConfirmClearAllView)
 ├── moderation/
 │   ├── engine.py                # ModerationEngine: spam burst tracking, cached evaluation, punishment escalation
+│   ├── rules.py                 # ModerationRule pipeline (Sticker, Gif, Invite, CustomEmote, UnicodeEmote, Word)
 │   ├── parsers.py               # WordFilter, EmoteParser, StickerParser, GifParser
 │   └── embeds.py                # Moderation help and audit-log embed builders
 ├── gemini/
-│   └── serv.py                  # GeminiService & facades: ask_llm, condense_memories, summarize_conversation, embed_text
+│   └── serv.py                  # LLMProvider Protocol, GeminiService & facades (ask_llm, condense_memories, summarize_conversation, embed_text)
 └── data/
     ├── pool.py                  # Thread-safe Queue connection pool + SchemaInitializer (auto-migration + pgvector probe)
     ├── db.py                    # Backward-compatible DB facade delegating to specialized repositories

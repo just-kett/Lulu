@@ -246,6 +246,37 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(expected.issubset(tree_names))
         await bot.close()
 
+    async def test_moderation_rule_pipeline_extensibility(self):
+        from moderation import DEFAULT_MESSAGE_RULES, ModerationEngine
+
+        class CustomFlagRule:
+            def check(self, payload, rules):
+                if "secret-banned" in payload.combined_content:
+                    return "Vi phạm rule mở rộng"
+                return None
+
+        engine = ModerationEngine(self.bot, message_rules=DEFAULT_MESSAGE_RULES + (CustomFlagRule(),))
+        engine.filter_cache[100] = {
+            "word_patterns": [],
+            "emote_ids": set(),
+            "emote_names": set(),
+            "unicode_emotes": [],
+            "sticker_ids": set(),
+            "sticker_names": set(),
+            "gif_keys": set(),
+            "gif_names": set(),
+            "max_warnings": 3,
+            "mute_minutes": 10,
+            "spam_limit": 0,
+            "spam_window": 5,
+            "block_invites": False,
+            "mod_log_channel_id": "",
+        }
+        flagged = self._make_msg("nội dung chứa secret-banned nè")
+        clean = self._make_msg("nội dung bình thường")
+        self.assertEqual(await engine.find_violation(flagged), "Vi phạm rule mở rộng")
+        self.assertIsNone(await engine.find_violation(clean))
+
 
 if __name__ == "__main__":
     unittest.main()

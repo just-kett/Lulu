@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "bot"))
 
 import discord
+from chat.media import MediaExtractionResult, MediaExtractor
 from chat.memory import MAX_IMAGE_BYTES, MemoryService
 from cogs.chat import Chat, _split_discord_message
 from data import db
@@ -587,6 +588,86 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
             mock_sum.assert_called_once()
             mock_set_sum.assert_called_once_with("channel_200", "Tóm tắt mới")
             mock_ep.assert_awaited_once_with("channel_200", "", "Tóm tắt mới")
+
+    async def test_di_llm_provider_and_media_extractor(self):
+        class FakeLLM:
+            def __init__(self):
+                self.ask_calls = []
+                self.summary_calls = []
+                self.embed_calls = []
+
+            def ask(self, prompt, history=None, extra_instruction=None, images=None):
+                self.ask_calls.append(prompt)
+                return "Trả lời qua FakeLLM ạ!"
+
+            def condense_memories(self, existing_notes):
+                return existing_notes
+
+            def summarize_conversation(self, existing_summary, messages_chunk):
+                self.summary_calls.append((existing_summary, messages_chunk))
+                return "Tóm tắt DI mới"
+
+            def embed_text(self, text, task_type="RETRIEVAL_DOCUMENT"):
+                self.embed_calls.append((text, task_type))
+                return [0.25, 0.75]
+
+        fake_llm = FakeLLM()
+        bot = MagicMock()
+        bot.user = SimpleNamespace(id=999, name="LuLu", display_name="LuLu")
+        bot.guilds = []
+        bot.emojis = []
+        bot.get_cog.return_value = None
+        bot.get_context = AsyncMock(return_value=SimpleNamespace(valid=False))
+
+        cog = Chat(bot, llm=fake_llm)
+        cog.commander_id = 100
+        cmd = SimpleNamespace(id=100, bot=False, name="kett", display_name="Kett")
+        channel = MagicMock()
+        channel.id = 200
+        channel.typing.return_value.__aenter__ = AsyncMock()
+        channel.typing.return_value.__aexit__ = AsyncMock(return_value=False)
+        msg = MagicMock(
+            id=600,
+            author=cmd,
+            guild=SimpleNamespace(id=1, name="TestGuild", emojis=[]),
+            channel=channel,
+            content="hey lulu test di",
+            clean_content="hey lulu test di",
+            mentions=[],
+            attachments=[],
+            stickers=[],
+            embeds=[],
+            reference=None,
+            reply=AsyncMock(),
+        )
+
+        with patch("cogs.chat.db.get_user_memory", return_value={"notes": "Ghi chú", "pinned_notes": ""}), \
+             patch("cogs.chat.db.get_persona_rule", return_value=None), \
+             patch("cogs.chat.db.load_history", return_value=[]), \
+             patch("cogs.chat.db.get_session_summary", return_value=""), \
+             patch("cogs.chat.db.save_message_pair", return_value=[]), \
+             patch("cogs.chat.db.search_episodic_memories", return_value=[]), \
+             patch("cogs.chat.db.add_episodic_memory") as mock_add_ep, \
+             patch.object(cog.memory, "get_channel_recent_context", new_callable=AsyncMock, return_value=""):
+            await cog.on_message(msg)
+            self.assertEqual(len(fake_llm.ask_calls), 1)
+            msg.reply.assert_awaited_once_with("Trả lời qua FakeLLM ạ!")
+
+            with patch("chat.memory.db.get_session_summary", return_value="Cũ"), \
+                 patch("chat.memory.db.set_session_summary") as mock_set_sum:
+                await cog.memory.roll_session_summary("channel_200", [{"role": "user", "content": "đi ăn cơm"}])
+                self.assertEqual(len(fake_llm.summary_calls), 1)
+                mock_set_sum.assert_called_once_with("channel_200", "Tóm tắt DI mới")
+                self.assertTrue(any(tt == "RETRIEVAL_DOCUMENT" for _, tt in fake_llm.embed_calls))
+                mock_add_ep.assert_called()
+
+        extractor = MediaExtractor(MagicMock(web_client=None))
+        self.assertIsNone(await extractor.fetch_image_from_url("http://127.0.0.1/secret.png"))
+        ssrf_msg = MagicMock(attachments=[], stickers=[], embeds=[], content="http://127.0.0.1/secret.png")
+        res = await extractor.extract_with_meta(ssrf_msg)
+        self.assertIsInstance(res, MediaExtractionResult)
+        self.assertEqual(res.images, [])
+        self.assertEqual(res.to_meta_dict(), {"oversize_count": 0, "extra_count": 0})
 
 
 if __name__ == "__main__":

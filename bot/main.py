@@ -8,6 +8,7 @@ import discord
 from discord.ext import commands
 
 from config import BotConfig
+from gemini.serv import GeminiService, LLMProvider
 from server import WebServer
 
 
@@ -21,6 +22,7 @@ class CustomBot(commands.Bot):
         initial_extentions: List[str],
         web_client: ClientSession,
         testing_guild_id: Optional[int] = None,
+        llm_provider: Optional[LLMProvider] = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -28,6 +30,7 @@ class CustomBot(commands.Bot):
         self.initial_extentions = initial_extentions
         self.web_client = web_client
         self.testing_guild_id = testing_guild_id
+        self.llm_provider = llm_provider
 
     async def setup_hook(self) -> None:
         self.tree.on_error = self.on_app_command_error
@@ -118,6 +121,10 @@ def _configure_logging() -> None:
 async def main() -> None:
     _configure_logging()
     config = BotConfig.from_env()
+    llm_provider = GeminiService(
+        api_key=config.llm_api_key,
+        system_prompt=config.system_prompt,
+    )
     async with ClientSession() as our_client:
         intents = discord.Intents.default()
         intents.message_content = True
@@ -127,6 +134,7 @@ async def main() -> None:
             help_command=None,
             config=config,
             web_client=our_client,
+            llm_provider=llm_provider,
             initial_extentions=["cogs.moderation", "cogs.chat"],
             intents=intents,
         ) as bot:

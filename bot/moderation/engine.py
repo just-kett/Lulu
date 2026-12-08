@@ -8,21 +8,18 @@ from discord.ext import commands
 
 from data import db
 from moderation.parsers import (
-    CUSTOM_EMOTE_RE,
-    INVITE_RE,
-    URL_RE,
-    ZERO_WIDTH_RE,
-    GifParser,
     MessagePayloadExtractor,
     WordFilter,
 )
+from moderation.rules import DEFAULT_MESSAGE_RULES, MessagePayload, ModerationRule
 
 
 class ModerationEngine:
     """Bộ máy kiểm duyệt thời gian thực: cache quy tắc, phát hiện vi phạm, chống spam và xử phạt."""
 
-    def __init__(self, bot: commands.Bot):
+    def __init__(self, bot: commands.Bot, message_rules: tuple[ModerationRule, ...] | None = None):
         self.bot = bot
+        self.message_rules = message_rules if message_rules is not None else DEFAULT_MESSAGE_RULES
         self.filter_cache: dict[int, dict] = {}
         self.spam_tracker: dict[tuple[int, int], deque[float]] = {}
         self.verdict_cache: OrderedDict[int, tuple[float, str | None]] = OrderedDict()
@@ -108,62 +105,17 @@ class ModerationEngine:
 
         rules = await self.get_guild_rules(message.guild.id)
         contents, stickers, attachments, embeds = MessagePayloadExtractor.extract(message)
-
-        for sticker in stickers:
-            if str(sticker.id) in rules["sticker_ids"] or sticker.name.lower() in rules["sticker_names"]:
-                return f"Sử dụng sticker bị cấm: `{sticker.name}`"
-
-        if rules["gif_keys"] or rules["gif_names"]:
-            for att in attachments:
-                if not GifParser.is_gif_attachment(att):
-                    continue
-                fname = (getattr(att, "filename", "") or "").lower()
-                size = getattr(att, "size", 0) or 0
-                if fname and fname in rules["gif_names"]:
-                    return f"Gửi GIF bị cấm: `{att.filename}`"
-                if fname and size and f"file:{size}:{fname}" in rules["gif_keys"]:
-                    return f"Gửi GIF bị cấm: `{att.filename}`"
-                att_url = getattr(att, "url", None)
-                if att_url:
-                    parsed = GifParser.parse_url(att_url)
-                    if parsed and parsed[0] in rules["gif_keys"]:
-                        return f"Gửi GIF bị cấm: `{att.filename or parsed[1]}`"
-
-            for emb in embeds:
-                for emb_url in MessagePayloadExtractor.iter_embed_urls(emb):
-                    parsed = GifParser.parse_url(emb_url)
-                    if parsed and parsed[0] in rules["gif_keys"]:
-                        return f"Gửi GIF bị cấm: {parsed[1]}"
-
-            for text in contents:
-                for raw_url in URL_RE.findall(text):
-                    parsed = GifParser.parse_url(raw_url)
-                    if parsed and parsed[0] in rules["gif_keys"]:
-                        return f"Gửi GIF bị cấm: {parsed[1]}"
-
-        if not contents:
-            return None
-
-        combined_content = "\n".join(contents)
-
-        if rules.get("block_invites") and INVITE_RE.search(combined_content):
-            return "Gửi link mời Discord không được phép"
-
-        for name, emote_id in CUSTOM_EMOTE_RE.findall(combined_content):
-            if emote_id in rules["emote_ids"] or name.lower() in rules["emote_names"]:
-                return f"Sử dụng emote bị cấm: `:{name}:`"
-
-        norm_content = combined_content.replace("\ufe0f", "")
-        for u_val, u_label in rules["unicode_emotes"]:
-            if u_val and u_val in norm_content:
-                return f"Sử dụng emote bị cấm: {u_label}"
-
-        text_only = ZERO_WIDTH_RE.sub("", CUSTOM_EMOTE_RE.sub(" ", combined_content))
-        deobfuscated = WordFilter.deobfuscate(text_only)
-        for label, pattern in rules["word_patterns"]:
-            if pattern.search(text_only) or pattern.search(deobfuscated):
-                return f"Sử dụng từ ngữ bị cấm: `{label}`"
-
+        payload = MessagePayload(
+            contents=contents,
+            stickers=stickers,
+            attachments=attachments,
+            embeds=embeds,
+            combined_content="\n".join(contents) if contents else "",
+        )
+        for rule in self.message_rules:
+            reason = rule.check(payload, rules)
+            if reason:
+                return reason
         return None
 
     async def find_reaction_violation(self, guild_id: int, emoji: discord.PartialEmoji) -> str | None:
