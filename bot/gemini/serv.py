@@ -30,7 +30,7 @@ class GeminiService:
         embedding_model: str = "gemini-embedding-001",
         embedding_dim: int = 768,
         enable_search_grounding: bool = True,
-        search_model: str = "gemini-2.5-flash",
+        search_model: str = "gemini-flash-lite-latest",
     ):
         self.model_name = model_name
         self.system_prompt = system_prompt
@@ -322,7 +322,7 @@ gemini_service = GeminiService(
     api_key=os.getenv("LLM"),
     system_prompt=os.getenv("SYSTEM_PROMPT") or "",
     enable_search_grounding=_parse_bool_flag(os.getenv("ENABLE_SEARCH_GROUNDING"), default=True),
-    search_model=(os.getenv("SEARCH_MODEL") or "").strip() or "gemini-2.5-flash",
+    search_model=(os.getenv("SEARCH_MODEL") or "").strip() or "gemini-flash-lite-latest",
 )
 client = gemini_service.client
 
