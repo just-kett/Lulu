@@ -4,14 +4,12 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from chat import ConfirmClearAllView, PromptBuilder, split_discord_message
-from config import BotConfig
+from chat import ConfirmClearAllView, PromptBuilder
 from data import db
-from gemini.serv import GeminiService, search_llm
 
 
 class ChatCommandsMixin:
-    """Nhóm lệnh tra cứu Google (/search), hồ sơ ghi nhớ (!memo), quy tắc ứng xử (!persona) và dọn dữ liệu (!clear)."""
+    """Nhóm lệnh quản lý hồ sơ ghi nhớ (!memo), quy tắc ứng xử (!persona) và dọn dữ liệu (!clear)."""
 
     async def _resolve_persona_target(self, ctx: commands.Context, raw_target: str) -> tuple[str | None, str]:
         cleaned = raw_target.strip()
@@ -261,62 +259,3 @@ class ChatCommandsMixin:
             await asyncio.to_thread(db.clear_history, session_id)
             await asyncio.to_thread(db.reset_user_memory, str(ctx.author.id))
             await ctx.reply("Em sẽ không quên chỉ huy đâu... Lịch sử trò chuyện của kênh và hồ sơ ký ức đã được làm mới hoàn toàn!")
-
-    @commands.hybrid_command(name='search', aliases=['google', 'tim'])
-    @app_commands.describe(query="Nội dung hoặc câu hỏi cần LuLu tra cứu bằng Google Search")
-    async def search_web(self, ctx: commands.Context, *, query: str):
-        """Tra cứu thông tin thời gian thực bằng Google Search Grounding."""
-        clean_query = (query or "").strip()
-        if not clean_query:
-            await self.reply_ephemeral(ctx, "Chỉ huy vui lòng nhập nội dung cần tra cứu nhé ạ.")
-            return
-
-        bot_cfg = getattr(self.bot, "config", None)
-        if isinstance(bot_cfg, BotConfig) and not bot_cfg.enable_search_grounding:
-            await self.reply_ephemeral(ctx, "Tính năng Google Search hiện đang tạm tắt trong cấu hình bot ạ.")
-            return
-
-        if hasattr(self, "_is_chat_rate_limited") and self._is_chat_rate_limited(ctx.author):
-            await self.reply_ephemeral(ctx, "Chỉ huy vui lòng chờ vài giây rồi tra cứu tiếp nhé ạ.")
-            return
-
-        await self.maybe_defer(ctx)
-
-        tz_name = bot_cfg.timezone_name if isinstance(bot_cfg, BotConfig) else "Asia/Ho_Chi_Minh"
-        search_model = bot_cfg.search_model if isinstance(bot_cfg, BotConfig) else None
-        current_time_text = PromptBuilder.format_current_time(tz_name)
-
-        try:
-            text, sources, queries = await asyncio.to_thread(
-                search_llm,
-                clean_query,
-                current_time_text=current_time_text,
-                model_name=search_model,
-            )
-        except Exception as e:
-            print(f"[LuLu Search Error] {e}")
-            await ctx.reply(
-                f"Dạ xin lỗi Chỉ huy, tra cứu Google Search đang gặp lỗi từ API hoặc hết hạn mức tìm kiếm ạ (`{type(e).__name__}`)."
-            )
-            return
-
-        answer = (text or "").strip() or "Em không tìm thấy thông tin phù hợp cho yêu cầu này ạ."
-        chunks = split_discord_message(answer)
-        if sources:
-            footer = GeminiService.format_sources_footer(sources)
-        elif not queries:
-            footer = "-# Lưu ý: Google Search chưa được model kích hoạt cho truy vấn này."
-        else:
-            footer = ""
-
-        if footer:
-            if len(chunks[-1]) + 2 + len(footer) <= 1950:
-                chunks[-1] = f"{chunks[-1]}\n\n{footer}"
-            else:
-                chunks.append(footer)
-
-        for idx, chunk in enumerate(chunks):
-            if idx == 0:
-                await ctx.reply(chunk)
-            else:
-                await ctx.send(chunk)

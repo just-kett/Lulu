@@ -1,6 +1,4 @@
-from datetime import datetime, timedelta, timezone
 import re
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import discord
 
 from chat.memory import MemoryService
@@ -8,26 +6,6 @@ from chat.memory import MemoryService
 
 class PromptBuilder:
     """Tạo prompt hội thoại, hồ sơ người dùng, bối cảnh đa tầng và phân tích tag AI."""
-
-    WEEKDAYS_VI = ("Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật")
-
-    @classmethod
-    def format_current_time(cls, tz_name: str = "Asia/Ho_Chi_Minh", now: datetime | None = None) -> str:
-        try:
-            tz = ZoneInfo(tz_name)
-        except (ZoneInfoNotFoundError, ValueError, KeyError):
-            tz = timezone(timedelta(hours=7))
-        dt = now.astimezone(tz) if now is not None else datetime.now(tz)
-        offset = dt.utcoffset()
-        if offset is None:
-            offset_str = "+0"
-        else:
-            total_minutes = int(offset.total_seconds() // 60)
-            sign = "+" if total_minutes >= 0 else "-"
-            hours, rem = divmod(abs(total_minutes), 60)
-            offset_str = f"{sign}{hours}" if rem == 0 else f"{sign}{hours}:{rem:02d}"
-        weekday = cls.WEEKDAYS_VI[dt.weekday()]
-        return f"{weekday}, ngày {dt.day:02d} tháng {dt.month:02d} năm {dt.year}, {dt.hour:02d}:{dt.minute:02d} (UTC{offset_str})"
 
     @staticmethod
     def format_member_notes(mem: dict | None, empty_fallback: str = "") -> str:
@@ -96,16 +74,10 @@ class PromptBuilder:
         session_summary: str,
         episodic_hits: list[str],
         channel_recent_text: str,
-        current_time_text: str | None = None,
     ) -> str:
         parts: list[str] = []
         if emoji_instruction:
             parts.append(emoji_instruction)
-        if current_time_text:
-            parts.append(
-                f"THỜI GIAN HIỆN TẠI:\n- {current_time_text}\n"
-                "- Luôn dùng mốc thời gian này làm 'hôm nay / hiện tại' khi trả lời ngày giờ."
-            )
         parts.append(profile_instruction)
         if target_instruction:
             parts.append(target_instruction)

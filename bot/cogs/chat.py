@@ -7,7 +7,6 @@ from discord.ext import commands
 from chat import ClearApprovalManager, MemoryService, PromptBuilder, split_discord_message
 from cogs.base import BaseCog
 from cogs.chat_commands import ChatCommandsMixin
-from config import BotConfig
 from data import db
 from gemini.serv import ask_llm
 
@@ -262,10 +261,6 @@ class Chat(ChatCommandsMixin, BaseCog):
                 target_sections.append(f"• {t_ident}, Vai trò: {t_role}: {t_notes}")
             target_instruction = PromptBuilder.build_target_instruction(target_sections, is_cmd)
 
-        bot_cfg = getattr(self.bot, "config", None)
-        tz_name = bot_cfg.timezone_name if isinstance(bot_cfg, BotConfig) else "Asia/Ho_Chi_Minh"
-        current_time_text = PromptBuilder.format_current_time(tz_name)
-
         full_extra_instruction = PromptBuilder.build_extra_instruction(
             emoji_instruction,
             profile_instruction,
@@ -273,7 +268,6 @@ class Chat(ChatCommandsMixin, BaseCog):
             session_summary,
             episodic_hits,
             channel_recent_text,
-            current_time_text=current_time_text,
         )
         print(f"[LuLu Debug] Session: {session_id} | Người nói: {author_name} ({'Chỉ huy' if is_cmd else 'Thành viên'}) | Emote: {len(emoji_mention_map)}")
 

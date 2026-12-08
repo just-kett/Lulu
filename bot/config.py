@@ -10,17 +10,6 @@ def _parse_optional_int(raw: str | None) -> int | None:
     return int(cleaned) if cleaned.isdigit() else None
 
 
-def _parse_bool(raw: str | None, default: bool = True) -> bool:
-    cleaned = (raw or "").strip().strip('"').strip("'").lower()
-    if not cleaned:
-        return default
-    if cleaned in {"0", "false", "no", "off"}:
-        return False
-    if cleaned in {"1", "true", "yes", "on"}:
-        return True
-    return default
-
-
 @dataclass(frozen=True)
 class BotConfig:
     """Cấu hình tập trung cho toàn bộ bot LuLu."""
@@ -31,9 +20,6 @@ class BotConfig:
     system_prompt: str
     commander_id: int | None
     emoji_guild_id: int | None
-    enable_search_grounding: bool = True
-    search_model: str | None = None
-    timezone_name: str = "Asia/Ho_Chi_Minh"
     default_status: str = "𝑻𝒉𝒊𝒔 𝒊𝒔 𝑳𝒖𝒄𝒊𝒂, 𝒕𝒉𝒆 𝑮𝒓𝒂𝒚 𝑹𝒂𝒗𝒆𝒏 𝑪𝒂𝒑𝒕𝒂𝒊𝒏."
 
     @classmethod
@@ -46,7 +32,4 @@ class BotConfig:
             system_prompt=os.getenv("SYSTEM_PROMPT") or "",
             commander_id=_parse_optional_int(os.getenv("COMMANDER_ID")),
             emoji_guild_id=_parse_optional_int(os.getenv("EMOJI_GUILD_ID")),
-            enable_search_grounding=_parse_bool(os.getenv("ENABLE_SEARCH_GROUNDING"), default=True),
-            search_model=(os.getenv("SEARCH_MODEL") or "").strip() or None,
-            timezone_name=(os.getenv("BOT_TIMEZONE") or "").strip() or "Asia/Ho_Chi_Minh",
         )

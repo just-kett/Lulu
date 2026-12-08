@@ -1,22 +1,9 @@
 import os
-import re
-from urllib.parse import urlparse
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
 load_dotenv()
-
-
-def _parse_bool_flag(raw: str | None, default: bool = True) -> bool:
-    cleaned = (raw or "").strip().strip('"').strip("'").lower()
-    if not cleaned:
-        return default
-    if cleaned in {"0", "false", "no", "off"}:
-        return False
-    if cleaned in {"1", "true", "yes", "on"}:
-        return True
-    return default
 
 
 class GeminiService:
@@ -29,96 +16,12 @@ class GeminiService:
         model_name: str = "gemini-flash-lite-latest",
         embedding_model: str = "gemini-embedding-001",
         embedding_dim: int = 768,
-        enable_search_grounding: bool = True,
-        search_model: str | None = None,
     ):
         self.model_name = model_name
         self.system_prompt = system_prompt
         self.embedding_model = embedding_model
         self.embedding_dim = embedding_dim
-        self.enable_search_grounding = enable_search_grounding
-        self.search_model = search_model
         self.client = genai.Client(api_key=api_key)
-
-    @staticmethod
-    def extract_search_queries(output) -> list[str]:
-        """Trích xuất danh sách truy vấn tìm kiếm thực tế từ grounding_metadata của Gemini."""
-        candidates = getattr(output, "candidates", None)
-        if not isinstance(candidates, list) or not candidates:
-            return []
-        metadata = getattr(candidates[0], "grounding_metadata", None)
-        if metadata is None:
-            return []
-        queries = getattr(metadata, "web_search_queries", None)
-        if not isinstance(queries, list) or not queries:
-            return []
-        return [q.strip() for q in queries if isinstance(q, str) and q.strip()]
-
-    @staticmethod
-    def extract_grounding_sources(output, max_sources: int = 3) -> list[tuple[str, str]]:
-        """Trích xuất danh sách (tiêu đề, URL) hợp lệ từ grounding_metadata của Gemini."""
-        candidates = getattr(output, "candidates", None)
-        if not isinstance(candidates, list) or not candidates:
-            return []
-        metadata = getattr(candidates[0], "grounding_metadata", None)
-        if metadata is None:
-            return []
-        chunks = getattr(metadata, "grounding_chunks", None)
-        if not isinstance(chunks, list) or not chunks:
-            return []
-
-        sources: list[tuple[str, str]] = []
-        seen_uris: set[str] = set()
-        for chunk in chunks:
-            web = getattr(chunk, "web", None)
-            if web is None:
-                continue
-            raw_uri = getattr(web, "uri", None)
-            if not isinstance(raw_uri, str):
-                continue
-            uri = raw_uri.strip()
-            if not uri.startswith(("http://", "https://")) or uri in seen_uris:
-                continue
-            seen_uris.add(uri)
-
-            title_val = getattr(web, "title", None)
-            domain_val = getattr(web, "domain", None)
-            if isinstance(title_val, str) and title_val.strip():
-                raw_title = title_val
-            elif isinstance(domain_val, str) and domain_val.strip():
-                raw_title = domain_val
-            else:
-                raw_title = urlparse(uri).netloc
-
-            clean_title = " ".join(re.sub(r"[\[\]()<>|\r\n]+", " ", raw_title).split())
-            if not clean_title:
-                clean_title = "Nguồn"
-            elif len(clean_title) > 45:
-                clean_title = clean_title[:42].rstrip() + "..."
-
-            sources.append((clean_title, uri))
-            if len(sources) >= max_sources:
-                break
-        return sources
-
-    @staticmethod
-    def format_sources_footer(sources: list[tuple[str, str]], max_length: int = 1900) -> str:
-        """Định dạng phần chân trang trích dẫn nguồn gọn gàng, ẩn embed preview cho Discord."""
-        if not sources:
-            return ""
-        prefix = "-# Nguồn: "
-        items: list[str] = []
-        current_len = len(prefix)
-        for title, uri in sources:
-            part = f"[{title}](<{uri}>)"
-            sep_len = 3 if items else 0
-            if current_len + sep_len + len(part) > max_length:
-                break
-            items.append(part)
-            current_len += sep_len + len(part)
-        if not items:
-            return ""
-        return prefix + " • ".join(items)
 
     @staticmethod
     def to_contents(history: list[dict]) -> list[types.Content]:
@@ -177,64 +80,6 @@ class GeminiService:
             return (output.text or "").strip()
         except ValueError:
             return ""
-
-    def search(
-        self,
-        query: str,
-        current_time_text: str | None = None,
-        model_name: str | None = None,
-    ) -> tuple[str, list[tuple[str, str]], list[str]]:
-        """Tra cứu thông tin thời gian thực bằng Google Search Grounding trên model chuyên trách."""
-        clean_query = (query or "").strip()
-        if not clean_query:
-            return "", [], []
-
-        sys_parts: list[str] = []
-        if self.system_prompt:
-            sys_parts.append(self.system_prompt)
-        if current_time_text:
-            sys_parts.append(f"THỜI GIAN HIỆN TẠI: {current_time_text}")
-        sys_parts.append(
-            "NHIỆM VỤ TRA CỨU GOOGLE SEARCH:\n"
-            "- BẮT BUỘC sử dụng công cụ Google Search để kiểm chứng và lấy thông tin thực tế mới nhất cho yêu cầu của người dùng.\n"
-            "- Tổng hợp câu trả lời ngắn gọn, chính xác bằng tiếng Việt tự nhiên theo giọng Lucia.\n"
-            "- Không tự bịa ngày tháng, số liệu hoặc đường dẫn URL."
-        )
-        config = types.GenerateContentConfig(
-            system_instruction="\n\n".join(sys_parts),
-            max_output_tokens=1500,
-            tools=[types.Tool(google_search=types.GoogleSearch())],
-        )
-
-        used_model = (model_name or self.search_model or self.model_name).strip() or self.model_name
-        try:
-            output = self.client.models.generate_content(
-                model=used_model,
-                contents=clean_query,
-                config=config,
-            )
-        except Exception as e:
-            err_lower = str(e).lower()
-            if used_model != self.model_name and ("404" in err_lower or "not found" in err_lower):
-                print(f"[LuLu Search Fallback] Model {used_model} không khả dụng ({e}), chuyển sang {self.model_name} (giữ Google Search)")
-                used_model = self.model_name
-                output = self.client.models.generate_content(
-                    model=used_model,
-                    contents=clean_query,
-                    config=config,
-                )
-            else:
-                raise
-
-        try:
-            text = (output.text or "").strip()
-        except ValueError:
-            text = ""
-
-        sources = self.extract_grounding_sources(output)
-        queries = self.extract_search_queries(output)
-        print(f"[LuLu Search] Model={used_model} | Queries={queries} | Nguồn={len(sources)}")
-        return text, sources, queries
 
     def condense_memories(self, existing_notes: str) -> str:
         """Tự động khử trùng lặp, giải quyết mâu thuẫn và cô đọng hồ sơ cá nhân."""
@@ -321,8 +166,6 @@ class GeminiService:
 gemini_service = GeminiService(
     api_key=os.getenv("LLM"),
     system_prompt=os.getenv("SYSTEM_PROMPT") or "",
-    enable_search_grounding=_parse_bool_flag(os.getenv("ENABLE_SEARCH_GROUNDING"), default=True),
-    search_model=(os.getenv("SEARCH_MODEL") or "").strip() or None,
 )
 client = gemini_service.client
 
@@ -337,24 +180,7 @@ def ask_llm(
     extra_instruction: str | None = None,
     images: list[tuple[bytes, str]] | None = None,
 ) -> str:
-    return gemini_service.ask(
-        prompt,
-        history=history,
-        extra_instruction=extra_instruction,
-        images=images,
-    )
-
-
-def search_llm(
-    query: str,
-    current_time_text: str | None = None,
-    model_name: str | None = None,
-) -> tuple[str, list[tuple[str, str]], list[str]]:
-    return gemini_service.search(
-        query,
-        current_time_text=current_time_text,
-        model_name=model_name,
-    )
+    return gemini_service.ask(prompt, history=history, extra_instruction=extra_instruction, images=images)
 
 
 def condense_memories(existing_notes: str) -> str:
