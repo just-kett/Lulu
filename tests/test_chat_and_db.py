@@ -10,7 +10,7 @@ import discord
 from chat.memory import MAX_IMAGE_BYTES, MemoryService
 from cogs.chat import Chat, _split_discord_message
 from data import db
-from gemini.serv import _to_contents, ask_llm
+from gemini.serv import GeminiService, _to_contents, ask_llm
 import server
 
 
@@ -587,6 +587,137 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
             mock_sum.assert_called_once()
             mock_set_sum.assert_called_once_with("channel_200", "Tóm tắt mới")
             mock_ep.assert_awaited_once_with("channel_200", "", "Tóm tắt mới")
+
+    def test_ask_llm_google_search_and_grounding_sources(self):
+        chunks = [
+            SimpleNamespace(web=SimpleNamespace(title="Bad [JS] Link", domain="evil.test", uri="javascript:alert(1)")),
+            SimpleNamespace(web=SimpleNamespace(title="Ftp Link", domain="ftp.test", uri="ftp://files.example.com/a")),
+            SimpleNamespace(web=SimpleNamespace(title="PGR [Global]\nPatch (3.0) | News", domain="pgr.example.com", uri="https://pgr.example.com/patch-3")),
+            SimpleNamespace(web=SimpleNamespace(title="Duplicate Link", domain="pgr.example.com", uri="https://pgr.example.com/patch-3")),
+            SimpleNamespace(web=SimpleNamespace(title=None, domain="", uri="https://kuro.example.org/events")),
+            SimpleNamespace(web=SimpleNamespace(title="A very long webpage title that clearly exceeds forty five characters limit", domain="long.example.net", uri="https://long.example.net/guide")),
+            SimpleNamespace(web=SimpleNamespace(title="Fourth Source Ignored", domain="fourth.example.com", uri="https://fourth.example.com/4")),
+        ]
+        real_output = SimpleNamespace(
+            text="Thông tin mới nhất đã có ạ.",
+            candidates=[
+                SimpleNamespace(
+                    grounding_metadata=SimpleNamespace(grounding_chunks=chunks),
+                )
+            ],
+        )
+        with patch("gemini.serv.client.models.generate_content", return_value=real_output) as mock_gen:
+            text, sources = ask_llm(
+                prompt="cập nhật mới nhất?",
+                history=[{"role": "user", "content": "cập nhật mới nhất?"}],
+                return_sources=True,
+            )
+            self.assertEqual(text, "Thông tin mới nhất đã có ạ.")
+            sent_cfg = mock_gen.call_args.kwargs["config"]
+            self.assertIsNotNone(sent_cfg.tools)
+            self.assertEqual(len(sent_cfg.tools), 1)
+            self.assertIsNotNone(sent_cfg.tools[0].google_search)
+            self.assertEqual(len(sources), 3)
+            self.assertEqual(sources[0], ("PGR Global Patch 3.0 News", "https://pgr.example.com/patch-3"))
+            self.assertEqual(sources[1], ("kuro.example.org", "https://kuro.example.org/events"))
+            self.assertTrue(sources[2][0].endswith("..."))
+            self.assertLessEqual(len(sources[2][0]), 45)
+            self.assertEqual(sources[2][1], "https://long.example.net/guide")
+
+        footer = GeminiService.format_sources_footer(sources)
+        self.assertEqual(
+            footer,
+            f"-# Nguồn: [PGR Global Patch 3.0 News](<https://pgr.example.com/patch-3>) • [kuro.example.org](<https://kuro.example.org/events>) • [{sources[2][0]}](<https://long.example.net/guide>)",
+        )
+        short_footer = GeminiService.format_sources_footer(sources, max_length=80)
+        self.assertEqual(short_footer, "-# Nguồn: [PGR Global Patch 3.0 News](<https://pgr.example.com/patch-3>)")
+        self.assertEqual(GeminiService.format_sources_footer(sources, max_length=20), "")
+
+        mock_magic_output = MagicMock(text="Chào Chỉ huy!")
+        self.assertEqual(GeminiService.extract_grounding_sources(mock_magic_output), [])
+
+    def test_ask_llm_google_search_fallback_and_disable(self):
+        fallback_output = SimpleNamespace(text="Trả lời không cần search ạ.", candidates=[])
+        with patch(
+            "gemini.serv.client.models.generate_content",
+            side_effect=[RuntimeError("tool unsupported"), fallback_output],
+        ) as mock_gen:
+            text, sources = ask_llm(
+                prompt="chào",
+                history=[{"role": "user", "content": "chào"}],
+                use_search=True,
+                return_sources=True,
+            )
+            self.assertEqual(text, "Trả lời không cần search ạ.")
+            self.assertEqual(sources, [])
+            self.assertEqual(mock_gen.call_count, 2)
+            self.assertIsNotNone(mock_gen.call_args_list[0].kwargs["config"].tools)
+            self.assertIsNone(mock_gen.call_args_list[1].kwargs["config"].tools)
+
+        with patch("gemini.serv.client.models.generate_content", return_value=fallback_output) as mock_gen_off:
+            text, sources = ask_llm(
+                prompt="chào",
+                history=[{"role": "user", "content": "chào"}],
+                use_search=False,
+                return_sources=True,
+            )
+            self.assertEqual(text, "Trả lời không cần search ạ.")
+            self.assertEqual(sources, [])
+            mock_gen_off.assert_called_once()
+            self.assertIsNone(mock_gen_off.call_args.kwargs["config"].tools)
+
+    async def test_chat_appends_grounding_sources_without_polluting_db(self):
+        bot = MagicMock()
+        bot.user = SimpleNamespace(id=999, name="LuLu", display_name="LuLu")
+        bot.guilds = []
+        bot.emojis = []
+        bot.get_cog.return_value = None
+        bot.get_context = AsyncMock(return_value=SimpleNamespace(valid=False))
+        cog = Chat(bot)
+        cog.commander_id = 100
+
+        cmd = SimpleNamespace(id=100, bot=False, name="kett", display_name="Kett")
+        channel = MagicMock()
+        channel.id = 200
+        channel.typing.return_value.__aenter__ = AsyncMock()
+        channel.typing.return_value.__aexit__ = AsyncMock(return_value=False)
+        channel.send = AsyncMock()
+
+        msg = MagicMock(
+            id=501,
+            author=cmd,
+            guild=SimpleNamespace(id=1, name="TestGuild", emojis=[]),
+            channel=channel,
+            content="hey lulu patch mới có gì?",
+            clean_content="hey lulu patch mới có gì?",
+            mentions=[],
+            attachments=[],
+            stickers=[],
+            embeds=[],
+            reference=None,
+            reply=AsyncMock(),
+        )
+
+        with patch("cogs.chat.db.get_user_memory", return_value={"notes": "", "pinned_notes": ""}), \
+             patch("cogs.chat.db.get_persona_rule", return_value=None), \
+             patch("cogs.chat.db.load_history", return_value=[]), \
+             patch("cogs.chat.db.get_session_summary", return_value=""), \
+             patch("cogs.chat.db.save_message_pair", return_value=[]) as mock_save, \
+             patch.object(cog.memory, "retrieve_episodic_memories", new_callable=AsyncMock, return_value=[]), \
+             patch.object(cog.memory, "get_channel_recent_context", new_callable=AsyncMock, return_value=""), \
+             patch(
+                 "cogs.chat.ask_llm",
+                 return_value=("Bản cập nhật mới đã ra mắt ạ!", [("PGR News", "https://example.com/patch")]),
+             ):
+            await cog.on_message(msg)
+            msg.reply.assert_awaited_once()
+            sent_reply = msg.reply.call_args.args[0]
+            self.assertIn("Bản cập nhật mới đã ra mắt ạ!", sent_reply)
+            self.assertIn("-# Nguồn: [PGR News](<https://example.com/patch>)", sent_reply)
+            mock_save.assert_called_once()
+            saved_bot_reply = mock_save.call_args.args[4]
+            self.assertEqual(saved_bot_reply, "Bản cập nhật mới đã ra mắt ạ!")
+            self.assertNotIn("https://example.com/patch", saved_bot_reply)
 
 
 if __name__ == "__main__":

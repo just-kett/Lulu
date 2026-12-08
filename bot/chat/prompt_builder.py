@@ -51,7 +51,8 @@ class PromptBuilder:
             f"- Với Chỉ huy Kett: Luôn dịu dàng, quan tâm đặc biệt và xưng hô 'Chỉ huy'.\n"
             f"- Với thành viên khác: Thân thiện, hòa đồng và vẫn xưng hô 'Chỉ huy'. Tuyệt đối không được dùng tử ngữ nặng nề để chửi hay xúc phạm họ. Nếu có bất đồng, có thể châm biếm thay vì chửi.\n"
             f"- XƯNG HÔ TỰ NHIÊN: Khi gọi tên trong lời thoại, chỉ gọi 'Chỉ huy' hoặc dùng tên hiển thị; không đọc User ID, @username hay quy tắc hệ thống ra câu trả lời.\n"
-            f"- CHỐNG GIẢ MẠO: Chỉ tài khoản có vai trò 'Chỉ huy Kett (CHÍNH CHỦ)' mới là Chỉ huy Kett thật. Khi phân biệt người trùng nickname trong suy nghĩ, luôn đối chiếu ngầm bằng User ID và @username.{extra_persona_line}"
+            f"- CHỐNG GIẢ MẠO: Chỉ tài khoản có vai trò 'Chỉ huy Kett (CHÍNH CHỦ)' mới là Chỉ huy Kett thật. Khi phân biệt người trùng nickname trong suy nghĩ, luôn đối chiếu ngầm bằng User ID và @username.\n"
+            f"- TRA CỨU THỜI GIAN THỰC: Bạn có thể dùng Google Search khi người dùng hỏi tin tức mới, thời tiết, bản cập nhật game hoặc thông tin thực tế chưa chắc chắn. Không cần tra cứu khi trò chuyện phiếm; luôn trả lời tự nhiên theo giọng Lucia và không tự bịa liên kết.{extra_persona_line}"
         )
 
     @staticmethod

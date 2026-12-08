@@ -7,8 +7,9 @@ from discord.ext import commands
 from chat import ClearApprovalManager, MemoryService, PromptBuilder, split_discord_message
 from cogs.base import BaseCog
 from cogs.chat_commands import ChatCommandsMixin
+from config import BotConfig
 from data import db
-from gemini.serv import ask_llm
+from gemini.serv import GeminiService, ask_llm
 
 _split_discord_message = split_discord_message
 
@@ -283,18 +284,28 @@ class Chat(ChatCommandsMixin, BaseCog):
         )
         llm_history = self.memory.sanitize_history_for_llm(history) + [{"role": "user", "content": clean_user_prompt}]
 
+        bot_cfg = getattr(self.bot, "config", None)
+        use_search = bot_cfg.enable_search_grounding if isinstance(bot_cfg, BotConfig) else None
+
         raw_answer = None
+        grounding_sources: list[tuple[str, str]] = []
         last_err = None
         async with message.channel.typing():
             for attempt in range(2):
                 try:
-                    raw_answer = await asyncio.to_thread(
+                    result = await asyncio.to_thread(
                         ask_llm,
                         prompt=clean_user_prompt,
                         history=llm_history,
                         extra_instruction=full_extra_instruction,
                         images=images or None,
+                        use_search=use_search,
+                        return_sources=True,
                     )
+                    if isinstance(result, tuple) and len(result) == 2:
+                        raw_answer, grounding_sources = result
+                    else:
+                        raw_answer, grounding_sources = result, []
                     break
                 except Exception as e:
                     last_err = e
@@ -331,7 +342,15 @@ class Chat(ChatCommandsMixin, BaseCog):
             if isinstance(pruned_rows, list) and pruned_rows:
                 asyncio.create_task(self.memory.roll_session_summary(session_id, pruned_rows))
             print(f"[LuLu Debug] Formatted answer gửi Discord: {repr(formatted_answer)}")
-            for idx, chunk in enumerate(split_discord_message(formatted_answer)):
+            chunks = split_discord_message(formatted_answer)
+            if grounding_sources:
+                footer = GeminiService.format_sources_footer(grounding_sources)
+                if footer:
+                    if len(chunks[-1]) + 2 + len(footer) <= 1950:
+                        chunks[-1] = f"{chunks[-1]}\n\n{footer}"
+                    else:
+                        chunks.append(footer)
+            for idx, chunk in enumerate(chunks):
                 if idx == 0:
                     await (reply_ctx.reply(chunk) if reply_ctx else message.reply(chunk))
                 else:
