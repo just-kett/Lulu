@@ -630,7 +630,7 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(text, "Thông tin mới nhất đã có ạ.")
             self.assertEqual(queries, ["pgr global patch 3.0"])
-            self.assertEqual(mock_gen.call_args.kwargs["model"], "gemini-2.5-flash")
+            self.assertEqual(mock_gen.call_args.kwargs["model"], "gemini-flash-lite-latest")
             sent_cfg = mock_gen.call_args.kwargs["config"]
             self.assertIsNotNone(sent_cfg.tools)
             self.assertEqual(len(sent_cfg.tools), 1)
@@ -689,7 +689,6 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
             commander_id=100,
             emoji_guild_id=None,
             enable_search_grounding=True,
-            search_model="gemini-2.5-flash",
             timezone_name="Asia/Ho_Chi_Minh",
         )
         bot = MagicMock()
@@ -719,7 +718,7 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
             await cog.search_web.callback(cog, ctx, query="pgr patch mới")
             mock_search.assert_called_once()
             self.assertIn("UTC+7", mock_search.call_args.kwargs["current_time_text"])
-            self.assertEqual(mock_search.call_args.kwargs["model_name"], "gemini-2.5-flash")
+            self.assertIsNone(mock_search.call_args.kwargs["model_name"])
             sent = ctx.reply.call_args.args[0]
             self.assertIn("Bản cập nhật mới đã ra mắt ạ!", sent)
             self.assertIn("-# Nguồn: [PGR News](<https://example.com/patch>)", sent)

@@ -30,7 +30,7 @@ class GeminiService:
         embedding_model: str = "gemini-embedding-001",
         embedding_dim: int = 768,
         enable_search_grounding: bool = True,
-        search_model: str = "gemini-flash-lite-latest",
+        search_model: str | None = None,
     ):
         self.model_name = model_name
         self.system_prompt = system_prompt
@@ -206,7 +206,7 @@ class GeminiService:
             tools=[types.Tool(google_search=types.GoogleSearch())],
         )
 
-        used_model = (model_name or self.search_model).strip() or self.model_name
+        used_model = (model_name or self.search_model or self.model_name).strip() or self.model_name
         try:
             output = self.client.models.generate_content(
                 model=used_model,
@@ -322,7 +322,7 @@ gemini_service = GeminiService(
     api_key=os.getenv("LLM"),
     system_prompt=os.getenv("SYSTEM_PROMPT") or "",
     enable_search_grounding=_parse_bool_flag(os.getenv("ENABLE_SEARCH_GROUNDING"), default=True),
-    search_model=(os.getenv("SEARCH_MODEL") or "").strip() or "gemini-flash-lite-latest",
+    search_model=(os.getenv("SEARCH_MODEL") or "").strip() or None,
 )
 client = gemini_service.client
 
