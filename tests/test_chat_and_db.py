@@ -708,6 +708,103 @@ class ChatAndDbTests(unittest.IsolatedAsyncioTestCase):
             mock_set_sum2.assert_called_once_with("channel_200", new_event_sum)
             mock_ep2.assert_awaited_once_with("channel_200", "", new_event_sum)
 
+    async def test_spontaneous_auto_reply_flow_and_command(self):
+        from config import BotConfig
+
+        cfg = BotConfig(
+            discord_token="t",
+            database_url="postgresql://x",
+            llm_api_key="k",
+            system_prompt="",
+            commander_id=100,
+            emoji_guild_id=None,
+            auto_reply_chance=0.08,
+            auto_reply_cooldown_seconds=120.0,
+        )
+        bot = MagicMock()
+        bot.config = cfg
+        bot.user = SimpleNamespace(id=999, name="LuLu", display_name="LuLu")
+        bot.guilds = []
+        bot.emojis = []
+        bot.get_cog.return_value = None
+        bot.get_context = AsyncMock(return_value=SimpleNamespace(valid=False))
+
+        cog = Chat(bot)
+        cog.commander_id = 100
+        alice = SimpleNamespace(id=555, bot=False, name="alice", display_name="Alice")
+        cmd = SimpleNamespace(id=100, bot=False, name="kett", display_name="Kett")
+        channel = MagicMock()
+        channel.id = 200
+        channel.typing.return_value.__aenter__ = AsyncMock()
+        channel.typing.return_value.__aexit__ = AsyncMock(return_value=False)
+        guild = SimpleNamespace(id=1, name="TestGuild", emojis=[])
+
+        def make_msg(mid, content, author=alice):
+            return MagicMock(
+                id=mid,
+                author=author,
+                guild=guild,
+                channel=channel,
+                content=content,
+                clean_content=content,
+                mentions=[],
+                attachments=[],
+                stickers=[],
+                embeds=[],
+                reference=None,
+                reply=AsyncMock(),
+            )
+
+        self.assertFalse(cog._should_auto_reply(make_msg(1, "ok"), "ok"))
+        self.assertFalse(cog._should_auto_reply(make_msg(2, "!rank someone"), "!rank someone"))
+        self.assertFalse(cog._should_auto_reply(make_msg(3, "https://example.com"), "https://example.com"))
+
+        fake_now = [1000.0]
+        m1 = make_msg(10, "tối nay mọi người đi ăn phở không?")
+        m2 = make_msg(11, "nghe hợp lý quá trời luôn đó!")
+        with patch("cogs.chat.time.monotonic", side_effect=lambda: fake_now[0]), \
+             patch("cogs.chat.random.random", return_value=0.01), \
+             patch("cogs.chat.db.get_user_memory", return_value={"notes": "", "pinned_notes": ""}), \
+             patch("cogs.chat.db.get_persona_rule", return_value=None), \
+             patch("cogs.chat.db.load_history", return_value=[]), \
+             patch("cogs.chat.db.get_session_summary", return_value=""), \
+             patch("cogs.chat.db.save_message_pair", return_value=[]), \
+             patch.object(cog.memory, "retrieve_episodic_memories", new_callable=AsyncMock, return_value=[]), \
+             patch.object(cog.memory, "get_channel_recent_context", new_callable=AsyncMock, return_value=""), \
+             patch("cogs.chat.ask_llm", return_value="Cho em đi ké với ạ!") as mock_ask:
+            await cog.on_message(m1)
+            mock_ask.assert_called_once()
+            self.assertIn("CHẾ ĐỘ TỰ NHIÊN GÓP CHUYỆN", mock_ask.call_args.kwargs["extra_instruction"])
+            m1.reply.assert_awaited_once_with("Cho em đi ké với ạ!")
+
+            fake_now[0] = 1030.0
+            await cog.on_message(m2)
+            self.assertEqual(mock_ask.call_count, 1)
+
+            fake_now[0] = 1200.0
+            with patch("cogs.chat.asyncio.sleep", new_callable=AsyncMock), \
+                 patch("cogs.chat.ask_llm", side_effect=RuntimeError("temp error")):
+                m3 = make_msg(12, "mai lại họp đầu tuần rồi chán quá")
+                await cog.on_message(m3)
+                m3.reply.assert_not_awaited()
+
+        ctx_view = MagicMock(guild=guild, channel=channel, author=alice, interaction=None)
+        ctx_view.reply = AsyncMock()
+        await cog.auto_reply_config.callback(cog, ctx_view, None, None)
+        self.assertIn("8%", ctx_view.reply.call_args.args[0])
+        self.assertIn("120", ctx_view.reply.call_args.args[0])
+
+        ctx_denied = MagicMock(guild=guild, channel=channel, author=alice, interaction=None)
+        ctx_denied.reply = AsyncMock()
+        await cog.auto_reply_config.callback(cog, ctx_denied, 0, None)
+        self.assertIn("Chỉ huy", ctx_denied.reply.call_args.args[0])
+
+        ctx_cmd = MagicMock(guild=guild, channel=channel, author=cmd, interaction=None)
+        ctx_cmd.reply = AsyncMock()
+        await cog.auto_reply_config.callback(cog, ctx_cmd, 0, 60)
+        self.assertIn("Tắt (`0%`)", ctx_cmd.reply.call_args.args[0])
+        self.assertFalse(cog._should_auto_reply(make_msg(13, "câu này đủ dài nhưng kênh đã tắt"), "câu này đủ dài nhưng kênh đã tắt"))
+
 
 if __name__ == "__main__":
     unittest.main()

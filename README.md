@@ -189,3 +189,4 @@ flowchart TD
 | `user_warnings` | Active/cleared moderation warnings per guild and user |
 | `guild_mod_settings` | Per-guild moderation thresholds (`max_warnings`, `mute_minutes`, `spam_limit`, `spam_window`, `block_invites`, `mod_log_channel_id`) |
 
+---

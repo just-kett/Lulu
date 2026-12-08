@@ -259,3 +259,48 @@ class ChatCommandsMixin:
             await asyncio.to_thread(db.clear_history, session_id)
             await asyncio.to_thread(db.reset_user_memory, str(ctx.author.id))
             await ctx.reply("Em sẽ không quên chỉ huy đâu... Lịch sử trò chuyện của kênh và hồ sơ ký ức đã được làm mới hoàn toàn!")
+"""
+    @commands.hybrid_command(name='autoreply', aliases=['autochat'])
+    @app_commands.describe(
+        chance="Xác suất tự phản hồi % cho kênh này (0 để tắt, 1-100 để bật; để trống để xem)",
+        cooldown="Thời gian nghỉ tối thiểu giữa 2 lần tự phản hồi trong kênh (giây, 5-3600)",
+    )
+    async def auto_reply_config(
+        self,
+        ctx: commands.Context,
+        chance: commands.Range[int, 0, 100] | None = None,
+        cooldown: commands.Range[int, 5, 3600] | None = None,
+    ):
+        Xem hoặc chỉnh xác suất LuLu tự tham gia trò chuyện ngẫu nhiên trong kênh.
+        if not ctx.guild or not isinstance(getattr(ctx.channel, "id", None), int):
+            await self.reply_ephemeral(ctx, "Lệnh này chỉ sử dụng trong kênh máy chủ thôi ạ.")
+            return
+
+        channel_id = ctx.channel.id
+        if chance is None and cooldown is None:
+            curr_chance = self._channel_auto_reply_chance.get(channel_id, self._auto_reply_chance)
+            curr_cd = self._channel_auto_reply_cooldown.get(channel_id, self._auto_reply_cooldown_seconds)
+            pct = int(round(curr_chance * 100))
+            state_txt = "Bật" if pct > 0 else "Tắt"
+            await ctx.reply(
+                f"Cấu hình tự phản hồi của kênh này: **{state_txt}** (`{pct}%`, nghỉ tối thiểu `{int(round(curr_cd))}` giây giữa 2 lần)."
+            )
+            return
+
+        if not self.is_commander(ctx.author):
+            await self.reply_ephemeral(ctx, "Chỉ có Chỉ huy Kett mới có quyền chỉnh chế độ tự phản hồi của LuLu ạ.")
+            return
+
+        if chance is not None:
+            self._channel_auto_reply_chance[channel_id] = chance / 100.0
+        if cooldown is not None:
+            self._channel_auto_reply_cooldown[channel_id] = float(cooldown)
+
+        new_chance = self._channel_auto_reply_chance.get(channel_id, self._auto_reply_chance)
+        new_cd = self._channel_auto_reply_cooldown.get(channel_id, self._auto_reply_cooldown_seconds)
+        pct = int(round(new_chance * 100))
+        state_txt = f"Bật (`{pct}%`)" if pct > 0 else "Tắt (`0%`)"
+        await ctx.reply(
+            f"Dạ Chỉ huy, em đã cập nhật tự phản hồi cho kênh này: {state_txt}, thời gian nghỉ `{int(round(new_cd))}` giây ạ."
+        )
+"""

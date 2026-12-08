@@ -1,4 +1,5 @@
 import asyncio
+import random
 import re
 import time
 import discord
@@ -7,6 +8,7 @@ from discord.ext import commands
 from chat import ClearApprovalManager, MemoryService, PromptBuilder, split_discord_message
 from cogs.base import BaseCog
 from cogs.chat_commands import ChatCommandsMixin
+from config import BotConfig
 from data import db
 from gemini.serv import LLMProvider, ask_llm
 
@@ -32,6 +34,14 @@ class Chat(ChatCommandsMixin, BaseCog):
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._user_chat_cooldowns: dict[int, float] = {}
         self._chat_cooldown_seconds: float = 2.5
+        bot_cfg = getattr(bot, "config", None)
+        self._auto_reply_chance: float = bot_cfg.auto_reply_chance if isinstance(bot_cfg, BotConfig) else 0.08
+        self._auto_reply_cooldown_seconds: float = (
+            bot_cfg.auto_reply_cooldown_seconds if isinstance(bot_cfg, BotConfig) else 120.0
+        )
+        self._channel_auto_reply_chance: dict[int, float] = {}
+        self._channel_auto_reply_cooldown: dict[int, float] = {}
+        self._channel_last_auto_reply: dict[int, float] = {}
 
     def _get_user_lock(self, user_id: int) -> asyncio.Lock:
         lock = self._user_locks.get(user_id)
@@ -84,15 +94,66 @@ class Chat(ChatCommandsMixin, BaseCog):
     async def cog_load(self):
         await asyncio.to_thread(db.init_db)
 
+    def _mark_channel_active(self, channel_id: int | None) -> None:
+        if not isinstance(channel_id, int):
+            return
+        now = time.monotonic()
+        if len(self._channel_last_auto_reply) > 256:
+            expired = [cid for cid, ts in self._channel_last_auto_reply.items() if now - ts >= 3600.0]
+            for cid in expired:
+                self._channel_last_auto_reply.pop(cid, None)
+        self._channel_last_auto_reply[channel_id] = now
+
+    def _should_auto_reply(self, message: discord.Message, clean_prompt: str) -> bool:
+        if not message.guild:
+            return False
+        channel_id = getattr(message.channel, "id", None)
+        if not isinstance(channel_id, int):
+            return False
+
+        chance = self._channel_auto_reply_chance.get(channel_id, self._auto_reply_chance)
+        if chance <= 0.0:
+            return False
+
+        stripped = (clean_prompt or "").strip()
+        if len(stripped) < 8:
+            return False
+        if stripped.startswith(("!", "/", ".", "?", "-", "$")):
+            return False
+        if stripped.startswith(("http://", "https://")) and " " not in stripped:
+            return False
+
+        user_lock = self._user_locks.get(message.author.id)
+        if user_lock is not None and user_lock.locked():
+            return False
+
+        cooldown = self._channel_auto_reply_cooldown.get(channel_id, self._auto_reply_cooldown_seconds)
+        now = time.monotonic()
+        last = self._channel_last_auto_reply.get(channel_id)
+        if last is not None and now < last + cooldown:
+            return False
+
+        if random.random() < chance:
+            self._mark_channel_active(channel_id)
+            return True
+        return False
+
     async def _respond(
         self,
         message: discord.Message,
         prompt: str,
         replied_message: discord.Message | None = None,
         reply_ctx: commands.Context | None = None,
+        spontaneous: bool = False,
     ):
         async with self._get_user_lock(message.author.id):
-            await self._process_respond(message, prompt, replied_message=replied_message, reply_ctx=reply_ctx)
+            await self._process_respond(
+                message,
+                prompt,
+                replied_message=replied_message,
+                reply_ctx=reply_ctx,
+                spontaneous=spontaneous,
+            )
 
     async def _extract_target_members(
         self,
@@ -210,6 +271,7 @@ class Chat(ChatCommandsMixin, BaseCog):
         prompt: str,
         replied_message: discord.Message | None = None,
         reply_ctx: commands.Context | None = None,
+        spontaneous: bool = False,
     ):
         session_id = self.memory.get_session_id(message)
         author_id = str(message.author.id)
@@ -277,6 +339,7 @@ class Chat(ChatCommandsMixin, BaseCog):
             session_summary,
             episodic_hits,
             channel_recent_text,
+            spontaneous=spontaneous,
         )
         print(f"[LuLu Debug] Session: {session_id} | Người nói: {author_name} ({'Chỉ huy' if is_cmd else 'Thành viên'}) | Emote: {len(emoji_mention_map)}")
 
@@ -313,8 +376,9 @@ class Chat(ChatCommandsMixin, BaseCog):
 
         if raw_answer is None:
             print(f"[LuLu Error] Không thể gọi Gemini API: {last_err}")
-            err_msg = "Dạ xin lỗi Chỉ huy, kết nối tới hệ thống xử lý AI đang tạm gián đoạn, vui lòng thử lại sau một chút nhé ạ."
-            await (reply_ctx.reply(err_msg) if reply_ctx else message.reply(err_msg))
+            if not spontaneous:
+                err_msg = "Dạ xin lỗi Chỉ huy, kết nối tới hệ thống xử lý AI đang tạm gián đoạn, vui lòng thử lại sau một chút nhé ạ."
+                await (reply_ctx.reply(err_msg) if reply_ctx else message.reply(err_msg))
             return
 
         print(f"[LuLu Debug] Raw answer từ AI: {repr(raw_answer)}")
@@ -346,7 +410,7 @@ class Chat(ChatCommandsMixin, BaseCog):
                     await (reply_ctx.reply(chunk) if reply_ctx else message.reply(chunk))
                 else:
                     await message.channel.send(chunk)
-        elif not react_emoji:
+        elif not react_emoji and not spontaneous:
             await (reply_ctx.reply("Dạ?") if reply_ctx else message.reply("Dạ?"))
 
         if react_emoji:
@@ -393,16 +457,22 @@ class Chat(ChatCommandsMixin, BaseCog):
                 replied_message = None
 
         clean_prompt = (getattr(message, "clean_content", None) or message.content or "").strip()
+        channel_id = getattr(message.channel, "id", None)
         if "hey lucia" in message.content.lower() or "hey lulu" in message.content.lower():
             if not self._is_chat_rate_limited(message.author):
+                self._mark_channel_active(channel_id)
                 await self._respond(message, clean_prompt, replied_message=replied_message)
         elif replied_message and replied_message.author == self.bot.user:
             if not self._is_chat_rate_limited(message.author):
+                self._mark_channel_active(channel_id)
                 await self._respond(message, clean_prompt, replied_message=replied_message)
         elif self.bot.user in message.mentions:
             if not self._is_chat_rate_limited(message.author):
                 prompt = self._strip_bot_mention(message)
+                self._mark_channel_active(channel_id)
                 await self._respond(message, prompt, replied_message=replied_message)
+        elif self._should_auto_reply(message, clean_prompt):
+            await self._respond(message, clean_prompt, replied_message=replied_message, spontaneous=True)
 
 
 async def setup(bot: commands.Bot):

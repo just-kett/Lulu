@@ -74,6 +74,7 @@ class PromptBuilder:
         session_summary: str,
         episodic_hits: list[str],
         channel_recent_text: str,
+        spontaneous: bool = False,
     ) -> str:
         parts: list[str] = []
         if emoji_instruction:
@@ -88,6 +89,12 @@ class PromptBuilder:
             parts.append(f"KÝ ỨC / SỰ KIỆN CŨ LIÊN QUAN:\n{mem_lines}")
         if channel_recent_text:
             parts.append(channel_recent_text)
+        if spontaneous:
+            parts.append(
+                "CHẾ ĐỘ TỰ NHIÊN GÓP CHUYỆN:\n"
+                "- Tin nhắn này không trực tiếp gọi tên bạn; bạn đang nghe cuộc trò chuyện trong kênh và tự nhiên góp lời ngắn gọn (1–2 câu), dí dỏm hoặc quan tâm theo giọng Lucia.\n"
+                "- Không hỏi 'có chuyện gì gọi em thế?' hay tỏ ra bị làm phiền."
+            )
         return "\n\n" + ("\n\n---\n\n".join(parts))
 
     @staticmethod
