@@ -31,7 +31,7 @@ class BotConfig:
     system_prompt: str
     commander_id: int | None
     emoji_guild_id: int | None
-    auto_reply_chance: float = 0.1
+    auto_reply_chance: float = 0.05
     auto_reply_cooldown_seconds: float = 120.0
     default_status: str = "𝑻𝒉𝒊𝒔 𝒊𝒔 𝑳𝒖𝒄𝒊𝒂, 𝒕𝒉𝒆 𝑮𝒓𝒂𝒚 𝑹𝒂𝒗𝒆𝒏 𝑪𝒂𝒑𝒕𝒂𝒊𝒏."
 
